@@ -54,13 +54,20 @@ Do not switch while the Python listener and Go listener would run against the sa
 
 ## Doc reading (doc-read)
 
-`bridge doc-read --url <feishu-link>` or `--token <token> --type docx|wiki|sheet [--out file]` prints Markdown.
+`bridge doc-read --url <feishu-link>` or `--token <token> --type docx|wiki|sheet|bitable [--out file]` prints Markdown.
 
 - docx: document title + all blocks converted (headings, lists, code fences, tables, image/file placeholders `feishu-image:<token>`).
-- wiki: resolves the node via wiki v2 get_node, then reads as docx or sheet; bitable/mindnote/slides nodes report unsupported.
+- wiki: resolves the node via wiki v2 get_node, then reads as docx, sheet, or bitable; mindnote/slides nodes report unsupported.
 - sheet: every worksheet becomes a Markdown table (first row as header; caps 1000 rows x 100 cols per sheet).
+- bitable (`/base/` links): lists data tables, pages through fields and records (cap 5000 records/table), renders one Markdown table per data table; multi-select, people, attachments, links, formulas, dates etc. convert to readable text.
 
-Required tenant scopes: `docx:document:readonly`, `wiki:wiki:readonly`, `sheets:spreadsheet:readonly` (included in `setup` addons). To enable on an existing app: run `bridge setup --update` and confirm the QR page (publishes a new version), or enable the scopes in the Feishu open platform and publish a new version (sensitive scopes may need tenant-admin approval). The target document must also be visible to the app (sharing settings / wiki membership). Permission failures exit non-zero with the Feishu error code (e.g. 99991672) plus these steps.
+Required tenant scopes: `docx:document:readonly`, `wiki:wiki:readonly`, `sheets:spreadsheet:readonly`, `bitable:app:readonly` (included in `setup` addons). To enable on an existing app: run `bridge setup --update` and confirm the QR page (publishes a new version), or enable the scopes in the Feishu open platform and publish a new version (sensitive scopes may need tenant-admin approval). The target document must also be visible to the app (sharing settings / wiki membership). Permission failures exit non-zero with the Feishu error code (e.g. 99991672) plus these steps.
+
+## Mentions, attachments, inbox rotation
+
+- Real @ mentions: plain-text `@name` does not notify. Use `--mention <open_id>:<显示名>` (repeatable) on `send`, `send-card`, or `send-table`; the bridge prepends `<at user_id="...">` tags (deduplicated against tags already in the text). Cards get the tags injected as a leading markdown element and into the text fallback.
+- Inbound attachments: standalone image/file/audio/video messages and images embedded in `post` rich text are downloaded to `data/attachments/<message_id>/` and recorded in inbox `attachments`; post text keeps the `[图片]` placeholder and appends the local path. Download failures are noted in the record text with the sanitized reason.
+- Inbox monthly rotation tolerates malformed lines: good lines archive as before, bad lines are isolated verbatim to `inbox.bad.jsonl` instead of blocking rotation. `doctor` prints `inbox_bad_lines` (current-file bad lines + isolated count). Rotation still never archives unprocessed (`status=new`) records.
 
 ## Stuck detection
 

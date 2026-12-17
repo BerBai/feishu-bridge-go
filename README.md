@@ -6,11 +6,12 @@ Go reimplementation of the Muse–Feishu bridge. It preserves the JSONL inbox/ou
 
 - `bridge setup` — create or update a Feishu bot app through the official one-click registration flow.
 - `bridge listen` — run the long-connection listener and outbox sender.
-- `bridge send`, `send-card`, `send-table`, `send-image` — queue and confirm delivery.
+- `bridge send`, `send-card`, `send-table`, `send-image` — queue and confirm delivery. `send`/`send-card`/`send-table` accept repeatable `--mention <open_id>:<显示名>` for real @ mentions (plain-text `@name` does not notify).
 - `bridge edit` — edit text/cards or update/close a streaming card.
 - `bridge progress` / `bridge heartbeat` — report task rounds and liveness to a streaming card; the listener watchdog warns at 5m without progress and marks stuck at 10m (stuck cards carry retry/abandon buttons).
 - `bridge react`, `react-batch`, `unreact`, `done-silent`, `enqueue`, `flush`, `history`, `get-message`, `doctor`, `hook-poll`.
-- `bridge doc-read --url <链接>`（或 `--token <token> --type docx|wiki|sheet`，可 `--out 文件`）：读取飞书云文档/知识库/电子表格并输出 Markdown。docx 按 Block 转 Markdown（标题、列表、代码块、表格、图片占位）；wiki 先解析节点再按类型读；电子表格逐工作表转 Markdown 表格。
+- `bridge doc-read --url <链接>`（或 `--token <token> --type docx|wiki|sheet|bitable`，可 `--out 文件`）：读取飞书云文档/知识库/电子表格/多维表格并输出 Markdown。docx 按 Block 转 Markdown（标题、列表、代码块、表格、图片占位）；wiki 先解析节点再按类型读；电子表格逐工作表转 Markdown 表格；多维表格逐数据表分页拉记录转 Markdown 表格（复杂字段转可读文本）。
+- 入站附件：独立图片/文件与 post 富文本内嵌图片均下载到 `data/attachments/` 并记入 inbox `attachments`；post 文本保留 `[图片]` 占位并附本地路径。inbox 月轮转对坏行容错：坏行隔离到 `inbox.bad.jsonl`，`doctor` 输出 `inbox_bad_lines` 计数。
 
 Configuration defaults to `config.yaml`; pass `--config <path>` before the subcommand for another instance. Runtime data is stored beside the configured inbox path.
 

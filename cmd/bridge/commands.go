@@ -76,6 +76,7 @@ func cmdDoctor(configPath string, args []string) int {
 	} else {
 		fmt.Printf("inbox_new: 读取失败 %v\n", err)
 	}
+	fmt.Printf("inbox_bad_lines: %d\n", inboxStore.BadLineCount())
 	outboxStore := outbox.New(cfg.OutboxPath())
 	if records, err := outboxStore.List(); err == nil {
 		counts := map[string]int{}
@@ -228,9 +229,17 @@ func cmdSend(configPath string, args []string) int {
 	inboxID := fs.String("inbox-message-id", "", "收件箱 message_id")
 	timeout := fs.Int("timeout", 180, "等待发送确认秒数")
 	async := fs.Bool("async", false, "只入队即返")
+	var mentions stringList
+	fs.Var(&mentions, "mention", "真 @ 目标 <open_id>:<显示名>，可重复")
 	if !parseFlags(fs, args) || !requireFlags(fs, "chat", "text") {
 		return 2
 	}
+	specs, err := feishu.ParseMentions(mentions)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	*text = feishu.ApplyMentions(*text, specs)
 	rt, code := runtimeOrFail(configPath)
 	if rt == nil {
 		return code
@@ -521,6 +530,20 @@ func buildCardFromFlags(fs *flag.FlagSet, cf *cardFlags, tableOnly bool) (map[st
 	return card, cardFallback(card, title), nil
 }
 
+// applyCardMentions 把真 @ 标签注入卡片首个 markdown 元素（无则新插入），
+// 并返回拼好标签的纯文本降级文本。卡片结构异常时只改降级文本。
+func applyCardMentions(card map[string]any, fallback string, specs []feishu.MentionSpec) string {
+	if len(specs) == 0 {
+		return fallback
+	}
+	tags := feishu.MentionTags(specs)
+	if body, ok := card["body"].(map[string]any); ok {
+		elements, _ := body["elements"].([]any)
+		body["elements"] = append([]any{map[string]any{"tag": "markdown", "content": tags}}, elements...)
+	}
+	return feishu.ApplyMentions(fallback, specs)
+}
+
 func cardFallback(card map[string]any, title string) string {
 	text, _ := feishu.CardToText(card)
 	if strings.TrimSpace(text) != "" {
@@ -572,9 +595,16 @@ func cmdSendTable(configPath string, args []string) int {
 	inboxID := fs.String("inbox-message-id", "", "收件箱 message_id")
 	timeout := fs.Int("timeout", 180, "等待发送确认秒数")
 	async := fs.Bool("async", false, "只入队即返")
+	var mentions stringList
+	fs.Var(&mentions, "mention", "真 @ 目标 <open_id>:<显示名>，可重复")
 	var cf cardFlags
 	registerCardFlags(fs, &cf, false)
 	if !parseFlags(fs, args) || !requireFlags(fs, "chat") {
+		return 2
+	}
+	specs, err := feishu.ParseMentions(mentions)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
 	card, fallback, err := buildCardFromFlags(fs, &cf, true)
@@ -582,6 +612,7 @@ func cmdSendTable(configPath string, args []string) int {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
+	fallback = applyCardMentions(card, fallback, specs)
 	rt, code := runtimeOrFail(configPath)
 	if rt == nil {
 		return code
@@ -601,9 +632,16 @@ func cmdSendCard(configPath string, args []string) int {
 	timeout := fs.Int("timeout", 180, "等待发送确认秒数")
 	async := fs.Bool("async", false, "只入队即返")
 	streamOpen := fs.Bool("stream-open", false, "打开流式卡片")
+	var mentions stringList
+	fs.Var(&mentions, "mention", "真 @ 目标 <open_id>:<显示名>，可重复")
 	var cf cardFlags
 	registerCardFlags(fs, &cf, true)
 	if !parseFlags(fs, args) || !requireFlags(fs, "chat") {
+		return 2
+	}
+	specs, err := feishu.ParseMentions(mentions)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
 	card, fallback, err := buildCardFromFlags(fs, &cf, false)
@@ -621,6 +659,7 @@ func cmdSendCard(configPath string, args []string) int {
 			return 1
 		}
 	}
+	fallback = applyCardMentions(card, fallback, specs)
 	rt, code := runtimeOrFail(configPath)
 	if rt == nil {
 		return code
