@@ -286,8 +286,10 @@ func (s *Store) ClaimDue(owner string, limit int) ([]*Record, error) {
 				break
 			}
 			r := it.rec
+			// 单实例锁保证同一时刻只有一个 listen：别人名下的 sending 必是已死进程的残留，立即回收；
+			// 自己名下的 sending 只在超过 ClaimStaleAfter 后回收（防本进程内卡死）。
 			claimable := (r.Status == "queued" && r.NextRetryAt <= now) ||
-				(r.Status == "sending" && now-r.ClaimedAt > ClaimStaleAfter)
+				(r.Status == "sending" && (r.ClaimedBy != owner || now-r.ClaimedAt > ClaimStaleAfter))
 			if !claimable {
 				continue
 			}

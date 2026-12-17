@@ -220,7 +220,7 @@ func TestClaimDueRespectsNextRetryAndStaleSending(t *testing.T) {
 		`{"queue_id":"q_future","chat_id":"oc_g","kind":"reply","status":"queued","next_retry_at":` + ftoa(now+3600) + `,"created_at":1}`,
 		`{"queue_id":"q_due","chat_id":"oc_g","kind":"reply","status":"queued","next_retry_at":` + ftoa(now-10) + `,"created_at":2}`,
 		`{"queue_id":"q_stale","chat_id":"oc_g","kind":"reply","status":"sending","claimed_by":"dead_worker","claimed_at":` + ftoa(now-ClaimStaleAfter-5) + `,"created_at":3}`,
-		`{"queue_id":"q_fresh_sending","chat_id":"oc_g","kind":"reply","status":"sending","claimed_by":"live_worker","claimed_at":` + ftoa(now-10) + `,"created_at":4}`,
+		`{"queue_id":"q_fresh_sending","chat_id":"oc_g","kind":"reply","status":"sending","claimed_by":"worker_b","claimed_at":` + ftoa(now-10) + `,"created_at":4}`,
 		`{"queue_id":"q_sent","chat_id":"oc_g","kind":"reply","status":"sent","created_at":5}`,
 	})
 	claimed, err := s.ClaimDue("worker_b", 50)
@@ -492,4 +492,24 @@ func TestRecordMarshalRoundTripExtra(t *testing.T) {
 func ftoa(f float64) string {
 	b, _ := json.Marshal(f)
 	return string(b)
+}
+
+func TestClaimDueReclaimsForeignSendingImmediately(t *testing.T) {
+	s, _ := newStore(t)
+	qid, _, err := s.Enqueue(&Record{ChatID: "oc_x", Kind: "reply", Text: "hi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.ClaimDue("sender-111", 10)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first claim: %v %d", err, len(first))
+	}
+	second, err := s.ClaimDue("sender-222", 10)
+	if err != nil || len(second) != 1 || second[0].QueueID != qid || second[0].ClaimedBy != "sender-222" {
+		t.Fatalf("foreign reclaim: %v %+v", err, second)
+	}
+	third, err := s.ClaimDue("sender-222", 10)
+	if err != nil || len(third) != 0 {
+		t.Fatalf("self reclaim should be empty: %v %d", err, len(third))
+	}
 }
