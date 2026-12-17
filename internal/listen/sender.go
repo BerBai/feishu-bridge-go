@@ -114,6 +114,11 @@ func (s *Sender) Pass(ctx context.Context) (int, int, error) {
 			if ok {
 				sentOK++
 				s.logf("outbox 已发送 %s → 飞书 message_id=%s", entry.QueueID, mid)
+				// 发送确认后收尾收件箱（标 done + 移除 Get）：异步/回收路径同样生效，
+				// 否则 listen 重启回收的条目会让 inbox 永久停在 new。
+				if entry.Kind == "reply" || entry.Kind == "stream_close" {
+					CloseInboxDone(ctx, s.client, s.inbox, entry.InboxMessageID, mid, entry.Text)
+				}
 			} else {
 				sentFail++
 				s.logf("outbox %s 已发出（飞书 message_id=%s）但认领已失效，回填失败，请人工核查是否重复发送", entry.QueueID, mid)
