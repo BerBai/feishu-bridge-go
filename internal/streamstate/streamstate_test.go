@@ -1,0 +1,200 @@
+package streamstate
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func testThresholds() Thresholds {
+	return Thresholds{WarnAfter: 300 * time.Second, StuckAfter: 600 * time.Second, HeartbeatStale: 120 * time.Second, StuckHeartbeat: 300 * time.Second}
+}
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "streams.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func createTestStream(t *testing.T, s *Store) *Stream {
+	t.Helper()
+	st, err := s.Create("oc_test", "om_inbox", "om_stream", "测试任务", json.RawMessage(`{"schema":"2.0"}`), "hash0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestEvaluateTable(t *testing.T) {
+	th := testThresholds()
+	base := 1_000_000.0
+	mk := func(progressAge, heartbeatAge float64, quietUntil float64) *Stream {
+		return &Stream{ID: "s1", CreatedAt: base - 3600, LastProgressAt: base - progressAge, LastHeartbeatAt: base - heartbeatAge, QuietUntil: quietUntil}
+	}
+	cases := []struct {
+		name      string
+		st        *Stream
+		wantLevel int
+		wantSlow  bool
+	}{
+		{"正常推进", mk(60, 60, 0), 0, false},
+		{"边界 5 分钟整不预警", mk(300, 300, 0), 0, false},
+		{"慢但心跳新鲜", mk(360, 30, 0), 0, true},
+		{"quiet-until 内豁免", mk(900, 900, base+60), 0, true},
+		{"quiet 已过期则预警", mk(360, 360, base-1), 1, false},
+		{"预警", mk(360, 360, 0), 1, false},
+		{"进展超 10 分钟但心跳未超 5 分钟仍预警", mk(660, 240, 0), 1, false},
+		{"卡死", mk(660, 660, 0), 2, false},
+		{"心跳新鲜永不卡死", mk(3600, 60, 0), 0, true},
+	}
+	for _, c := range cases {
+		ev := Evaluate(c.st, th, base)
+		if ev.Level != c.wantLevel || ev.Slow != c.wantSlow {
+			t.Errorf("%s: got level=%d slow=%v, want level=%d slow=%v", c.name, ev.Level, ev.Slow, c.wantLevel, c.wantSlow)
+		}
+	}
+}
+
+func TestEvaluateLegacyStreamWithoutProgressFields(t *testing.T) {
+	// Streams created before this feature have no progress fields; CreatedAt
+	// is the baseline so they still get watched.
+	st := &Stream{ID: "old", CreatedAt: 1000}
+	ev := Evaluate(st, testThresholds(), 1000+660)
+	if ev.Level != 2 {
+		t.Fatalf("legacy stream: got level=%d want 2", ev.Level)
+	}
+}
+
+func TestMarkProgressAndHeartbeat(t *testing.T) {
+	s := openTestStore(t)
+	st := createTestStream(t, s)
+	if st.LastProgressAt == 0 || st.LastHeartbeatAt == 0 {
+		t.Fatal("Create 应初始化 LastProgressAt/LastHeartbeatAt")
+	}
+	now := st.CreatedAt + 700 // 700s later: beyond warn threshold
+	up, err := s.markProgressAt(st.ID, ProgressUpdate{Round: 3, Phase: "tool", Detail: "查排期", Text: "里程碑", QuietSeconds: 900}, 300*time.Second, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up.Round != 3 || up.Phase != "tool" || up.Detail != "查排期" || up.ProgressText != "里程碑" {
+		t.Fatalf("progress 字段未落盘: %+v", up)
+	}
+	if up.LastProgressAt != now || up.LastHeartbeatAt != now {
+		t.Fatal("progress 应同时刷新心跳")
+	}
+	if up.QuietUntil != now+900 {
+		t.Fatalf("quiet-until 未设置: %v", up.QuietUntil)
+	}
+	if up.RecoveredAt != now || up.RecoveredGapSeconds != 700 {
+		t.Fatalf("恢复间隔未记录: recovered_at=%v gap=%v", up.RecoveredAt, up.RecoveredGapSeconds)
+	}
+	// Heartbeat refreshes liveness only, never progress.
+	hb, err := s.markHeartbeatAt(st.ID, 0, now+120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hb.LastHeartbeatAt != now+120 || hb.LastProgressAt != now {
+		t.Fatalf("heartbeat 不应刷新进展时间: %+v", hb)
+	}
+	// Short gap progress does not record recovery.
+	up2, err := s.markProgressAt(st.ID, ProgressUpdate{Round: 4}, 300*time.Second, now+180)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up2.RecoveredAt != now {
+		t.Fatalf("短间隔不应刷新 RecoveredAt: %v", up2.RecoveredAt)
+	}
+	if up2.Round != 4 || up2.Phase != "tool" {
+		t.Fatalf("空 phase 应保留旧值: %+v", up2)
+	}
+}
+
+func TestMarkProgressClosedStreamFails(t *testing.T) {
+	s := openTestStore(t)
+	st := createTestStream(t, s)
+	if err := s.Close(st.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkProgress(st.ID, ProgressUpdate{Round: 1}, time.Minute); err == nil {
+		t.Fatal("已关闭的流应拒绝 progress")
+	}
+	if _, err := s.MarkHeartbeat(st.ID, 0); err == nil {
+		t.Fatal("已关闭的流应拒绝 heartbeat")
+	}
+}
+
+func TestWatchStateTransitions(t *testing.T) {
+	s := openTestStore(t)
+	st := createTestStream(t, s)
+	if err := s.setWatchStateAt(st.ID, 1, false, 2000); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Get(st.ID)
+	if got.StuckLevel != 1 || got.StuckSince != 2000 {
+		t.Fatalf("进预警应 stamp StuckSince: %+v", got)
+	}
+	if err := s.setWatchStateAt(st.ID, 2, false, 2300); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.Get(st.ID)
+	if got.StuckSince != 2000 {
+		t.Fatalf("预警→卡死应保留 StuckSince: %v", got.StuckSince)
+	}
+	if err := s.setWatchStateAt(st.ID, 0, true, 2400); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.Get(st.ID)
+	if !got.Slow || got.StuckSince != 2000 {
+		t.Fatalf("慢状态保留 StuckSince: %+v", got)
+	}
+	if err := s.setWatchStateAt(st.ID, 0, false, 2500); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.Get(st.ID)
+	if got.StuckSince != 0 || got.Slow {
+		t.Fatalf("恢复正常应清 StuckSince: %+v", got)
+	}
+}
+
+func TestListOpenAndPersistence(t *testing.T) {
+	s := openTestStore(t)
+	a := createTestStream(t, s)
+	if _, err := s.Create("oc_test", "om2", "om_stream2", "二号", json.RawMessage(`{}`), "h"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(a.ID); err != nil {
+		t.Fatal(err)
+	}
+	open := s.ListOpen()
+	if len(open) != 1 || open[0].ID != "om_stream2" {
+		t.Fatalf("ListOpen 应排除已关闭: %+v", open)
+	}
+	// Reload from disk: new fields survive.
+	s2, err := Open(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := s2.Get("om_stream2")
+	if !ok || got.LastProgressAt == 0 {
+		t.Fatalf("重载后字段丢失: %+v", got)
+	}
+}
+
+func TestMarkStreamAction(t *testing.T) {
+	s := openTestStore(t)
+	st := createTestStream(t, s)
+	if err := s.MarkStreamAction(st.ID, "retry"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Get(st.ID)
+	if got.RetryRequestedAt == 0 {
+		t.Fatal("retry 应记录时间")
+	}
+	if err := s.MarkStreamAction(st.ID, "bogus"); err == nil {
+		t.Fatal("未知 action 应报错")
+	}
+}

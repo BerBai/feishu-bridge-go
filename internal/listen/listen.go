@@ -1,0 +1,750 @@
+package listen
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
+
+	"github.com/BerBai/feishu-bridge-go/internal/config"
+	"github.com/BerBai/feishu-bridge-go/internal/dedup"
+	"github.com/BerBai/feishu-bridge-go/internal/feishu"
+	"github.com/BerBai/feishu-bridge-go/internal/filelock"
+	"github.com/BerBai/feishu-bridge-go/internal/inbox"
+	"github.com/BerBai/feishu-bridge-go/internal/outbox"
+	"github.com/BerBai/feishu-bridge-go/internal/policy"
+	"github.com/BerBai/feishu-bridge-go/internal/streamstate"
+)
+
+type Health struct {
+	PID              int      `json:"pid"`
+	WSState          string   `json:"ws_state"`
+	LastFrameAt      float64  `json:"last_frame_at"`
+	LastEventAt      float64  `json:"last_event_at"`
+	Reconnects       int      `json:"reconnects"`
+	UpdatedAt        float64  `json:"updated_at"`
+	ExitReason       string   `json:"exit_reason,omitempty"`
+	BackfillDegraded []string `json:"backfill_degraded,omitempty"`
+}
+
+type batchWindow struct {
+	id    string
+	first time.Time
+	last  time.Time
+}
+
+type parentResult struct {
+	author   string
+	resolved bool
+}
+
+type Runner struct {
+	cfg     *config.Config
+	client  *feishu.Client
+	inbox   *inbox.Store
+	outbox  *outbox.Store
+	dedup   *dedup.Index
+	policy  *policy.Evaluator
+	sender  *Sender
+	streams *streamstate.Store
+	Logf    func(format string, args ...any)
+
+	mu               sync.Mutex
+	health           Health
+	reconnectingFrom time.Time
+	disconnectedFrom time.Time
+	consecutiveErrs  int
+	backfilling      atomic.Bool
+	knownChats       map[string]string
+	batches          map[string]*batchWindow
+	batchSeq         uint64
+	parentCache      map[string]parentResult
+	targetSelfCache  map[string]bool
+	msgLocks         sync.Map
+}
+
+func NewRunner(cfg *config.Config, client *feishu.Client, inboxStore *inbox.Store, outboxStore *outbox.Store, dedupIndex *dedup.Index, streams *streamstate.Store) (*Runner, error) {
+	streaks, err := policy.OpenStreakStore(cfg.PolicyStatePath())
+	if err != nil {
+		return nil, err
+	}
+	r := &Runner{
+		cfg: cfg, client: client, inbox: inboxStore, outbox: outboxStore, dedup: dedupIndex, streams: streams,
+		Logf: func(string, ...any) {}, knownChats: inboxStore.KnownChatTypes(),
+		batches: map[string]*batchWindow{}, parentCache: map[string]parentResult{}, targetSelfCache: map[string]bool{},
+		health: Health{PID: os.Getpid(), WSState: "starting"},
+	}
+	r.policy = policy.New(cfg, r.resolveParent, streaks)
+	r.sender = NewSender(cfg, client, inboxStore, outboxStore, streams)
+	r.sender.Logf = func(format string, args ...any) { r.logf(format, args...) }
+	return r, nil
+}
+
+func (r *Runner) logf(format string, args ...any) {
+	if r.Logf != nil {
+		r.Logf(format, args...)
+	}
+}
+
+func nowFloat() float64 { return float64(time.Now().UnixNano()) / 1e9 }
+
+func (r *Runner) Run(ctx context.Context) error {
+	if err := os.MkdirAll(r.cfg.DataDir(), 0o755); err != nil {
+		return err
+	}
+	lock, err := filelock.Acquire(filepath.Join(r.cfg.DataDir(), "listen.lock"), true, true)
+	if err != nil {
+		r.logf("另一个 listen 实例正在运行，本实例直接退出（避免双进程重复发信）")
+		return nil
+	}
+	defer lock.Release()
+	_, _ = fmt.Fprintf(lock.File(), "%d", os.Getpid())
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go r.sender.Loop(runCtx)
+	go r.healthLoop(runCtx)
+	go r.streamWatchLoop(runCtx)
+	go r.workerLoop(runCtx)
+
+	events := make(chan any, 512)
+	d := dispatcher.NewEventDispatcher("", "")
+	d.OnP2MessageReceiveV1(func(_ context.Context, event *larkim.P2MessageReceiveV1) error {
+		r.touchEvent()
+		rec := r.client.NormalizeEvent(event)
+		r.assignBatch(rec)
+		select {
+		case events <- rec:
+		default:
+			go func() { events <- rec }()
+		}
+		return nil
+	})
+	d.OnP2MessageReactionCreatedV1(func(_ context.Context, event *larkim.P2MessageReactionCreatedV1) error {
+		r.touchEvent()
+		select {
+		case events <- event:
+		default:
+			go func() { events <- event }()
+		}
+		return nil
+	})
+	d.OnP2MessageReactionDeletedV1(func(_ context.Context, event *larkim.P2MessageReactionDeletedV1) error {
+		r.touchEvent()
+		select {
+		case events <- event:
+		default:
+			go func() { events <- event }()
+		}
+		return nil
+	})
+	d.OnP2CardActionTrigger(func(_ context.Context, event *callback.CardActionTriggerEvent) (*callback.CardActionTriggerResponse, error) {
+		r.touchEvent()
+		select {
+		case events <- event:
+		default:
+			go func() { events <- event }()
+		}
+		return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: "success", Content: "已收到"}}, nil
+	})
+	go func() {
+		for ev := range events {
+			r.handleEvent(runCtx, ev)
+		}
+	}()
+
+	ws := r.client.NewWSClient(d, feishu.WSCallbacks{
+		OnReady: func() {
+			r.mu.Lock()
+			r.health.WSState = "connected"
+			r.health.LastFrameAt = nowFloat()
+			r.consecutiveErrs = 0
+			r.reconnectingFrom = time.Time{}
+			r.disconnectedFrom = time.Time{}
+			r.mu.Unlock()
+			r.writeHealth()
+			r.logf("飞书长连接已连接")
+			go r.backfill(runCtx)
+		},
+		OnError: func(err error) {
+			r.mu.Lock()
+			r.consecutiveErrs++
+			r.health.LastFrameAt = nowFloat()
+			r.mu.Unlock()
+			r.logf("飞书长连接错误: %s", feishu.Sanitize(err.Error()))
+			r.writeHealth()
+		},
+		OnReconnecting: func() {
+			r.mu.Lock()
+			r.health.WSState = "reconnecting"
+			r.health.Reconnects++
+			r.reconnectingFrom = time.Now()
+			r.mu.Unlock()
+			r.writeHealth()
+		},
+		OnReconnected: func() {
+			r.mu.Lock()
+			r.health.WSState = "connected"
+			r.health.LastFrameAt = nowFloat()
+			r.consecutiveErrs = 0
+			r.reconnectingFrom = time.Time{}
+			r.disconnectedFrom = time.Time{}
+			r.mu.Unlock()
+			r.writeHealth()
+			go r.backfill(runCtx)
+		},
+		OnDisconnected: func() {
+			r.mu.Lock()
+			r.health.WSState = "disconnected"
+			r.disconnectedFrom = time.Now()
+			r.mu.Unlock()
+			r.writeHealth()
+		},
+	})
+
+	r.logf("启动飞书长连接监听（Ctrl+C 退出）…")
+	startErr := make(chan error, 1)
+	go func() { startErr <- ws.Start(runCtx) }()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			ws.Close()
+			<-startErr
+			return nil
+		case err := <-startErr:
+			if ctx.Err() != nil {
+				return nil
+			}
+			r.setExitReason("ws_start_returned")
+			if err != nil {
+				return fmt.Errorf("监听连接结束: %w", err)
+			}
+			return fmt.Errorf("监听连接结束（非主动退出）")
+		case <-ticker.C:
+			if reason := r.selfExitReason(); reason != "" {
+				r.setExitReason(reason)
+				r.logf("listen 自退: %s", reason)
+				ws.Close()
+				<-startErr
+				return fmt.Errorf("listen 自退: %s", reason)
+			}
+		}
+	}
+}
+
+func (r *Runner) selfExitReason() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.consecutiveErrs >= 5 {
+		return "consecutive_ws_errors>=5"
+	}
+	if !r.reconnectingFrom.IsZero() && time.Since(r.reconnectingFrom) > 90*time.Second {
+		return "reconnecting_over_90s"
+	}
+	if !r.disconnectedFrom.IsZero() && time.Since(r.disconnectedFrom) > 90*time.Second {
+		return "disconnected_over_90s"
+	}
+	return ""
+}
+
+func (r *Runner) setExitReason(reason string) {
+	r.mu.Lock()
+	r.health.ExitReason = reason
+	r.health.WSState = "exiting"
+	r.mu.Unlock()
+	r.writeHealth()
+}
+
+func (r *Runner) touchEvent() {
+	r.mu.Lock()
+	now := nowFloat()
+	r.health.LastEventAt = now
+	r.health.LastFrameAt = now
+	r.mu.Unlock()
+}
+
+func (r *Runner) healthLoop(ctx context.Context) {
+	r.writeHealth()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.writeHealth()
+		}
+	}
+}
+
+func (r *Runner) writeHealth() {
+	r.mu.Lock()
+	h := r.health
+	h.PID = os.Getpid()
+	h.UpdatedAt = nowFloat()
+	r.mu.Unlock()
+	b, err := json.Marshal(h)
+	if err != nil {
+		return
+	}
+	tmp := r.cfg.HealthPath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err == nil {
+		_ = os.Rename(tmp, r.cfg.HealthPath())
+	}
+}
+
+func (r *Runner) workerLoop(ctx context.Context) {
+	<-ctx.Done()
+}
+
+func (r *Runner) handleEvent(ctx context.Context, ev any) {
+	switch e := ev.(type) {
+	case *inbox.Record:
+		r.processMessage(ctx, e)
+	case *larkim.P2MessageReactionCreatedV1:
+		r.processReaction(ctx, e.Event.MessageId, e.Event.ReactionType, e.Event.OperatorType, e.Event.UserId, e.Event.AppId, e.Event.ActionTime, "added")
+	case *larkim.P2MessageReactionDeletedV1:
+		r.processReaction(ctx, e.Event.MessageId, e.Event.ReactionType, e.Event.OperatorType, e.Event.UserId, e.Event.AppId, e.Event.ActionTime, "removed")
+	case *callback.CardActionTriggerEvent:
+		r.processCardAction(ctx, e)
+	}
+}
+
+func (r *Runner) assignBatch(rec *inbox.Record) {
+	if rec == nil || rec.ChatID == "" {
+		return
+	}
+	now := time.Now()
+	quiet := time.Duration(r.cfg.Batch.QuietMS) * time.Millisecond
+	maxAge := time.Duration(r.cfg.Batch.MaxMS) * time.Millisecond
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w := r.batches[rec.ChatID]
+	if w == nil || now.Sub(w.last) > quiet || now.Sub(w.first) > maxAge {
+		r.batchSeq++
+		w = &batchWindow{id: fmt.Sprintf("b_%d_%d", now.UnixNano(), r.batchSeq), first: now, last: now}
+		r.batches[rec.ChatID] = w
+	} else {
+		w.last = now
+	}
+	rec.BatchID = w.id
+}
+
+func (r *Runner) resolveParent(parentID string) (string, bool) {
+	if parentID == "" {
+		return "", false
+	}
+	r.mu.Lock()
+	if cached, ok := r.parentCache[parentID]; ok {
+		r.mu.Unlock()
+		return cached.author, cached.resolved
+	}
+	r.mu.Unlock()
+	if author, ok := r.inbox.ParentAuthor(parentID); ok {
+		r.cacheParent(parentID, author, true)
+		return author, true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	msg, err := r.client.GetMessage(ctx, parentID)
+	if err != nil {
+		r.cacheParent(parentID, "", false)
+		return "", false
+	}
+	r.cacheParent(parentID, msg.OpenID, true)
+	return msg.OpenID, true
+}
+
+func (r *Runner) cacheParent(parentID, author string, resolved bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.parentCache[parentID] = parentResult{author: author, resolved: resolved}
+}
+
+func (r *Runner) backfill(ctx context.Context) {
+	if !r.backfilling.CompareAndSwap(false, true) {
+		return
+	}
+	defer r.backfilling.Store(false)
+	r.mu.Lock()
+	chats := make(map[string]string, len(r.knownChats))
+	for k, v := range r.knownChats {
+		chats[k] = v
+	}
+	r.mu.Unlock()
+	if len(chats) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(chats))
+	for id := range chats {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	var degraded []string
+	for _, chatID := range ids {
+		listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		msgs, err := r.client.ListRecentMessages(listCtx, chatID, chats[chatID], 50)
+		cancel()
+		if err != nil {
+			r.logf("历史补拉 %s 失败，已跳过: %s", chatID, feishu.Sanitize(err.Error()))
+			if feishu.ErrorCode(err) == 230027 {
+				degraded = append(degraded, chatID)
+			}
+			continue
+		}
+		added := 0
+		for _, msg := range msgs {
+			r.assignBatch(msg)
+			if r.processMessage(ctx, msg) {
+				added++
+			}
+		}
+		if added > 0 {
+			r.logf("历史补拉 %s: 找回 %d 条断线期间的消息", chatID, added)
+		}
+	}
+	r.mu.Lock()
+	r.health.BackfillDegraded = degraded
+	r.mu.Unlock()
+	r.writeHealth()
+}
+
+func (r *Runner) processMessage(ctx context.Context, rec *inbox.Record) bool {
+	if rec == nil || rec.OpenID == "" {
+		return false
+	}
+	lockAny, _ := r.msgLocks.LoadOrStore(rec.MessageID, &sync.Mutex{})
+	msgLock := lockAny.(*sync.Mutex)
+	msgLock.Lock()
+	defer msgLock.Unlock()
+	if r.inbox.Exists(rec.MessageID) {
+		return false
+	}
+	dec := r.policy.Evaluate(rec)
+	if !dec.Accept {
+		r.logf("忽略消息 %s: %s", rec.MessageID, dec.Reason)
+		return false
+	}
+	if !feishu.SupportedMsgTypes[rec.MsgType] {
+		r.logf("不支持的消息类型，已跳过: %s message_id=%s", rec.MsgType, rec.MessageID)
+		return false
+	}
+	rec.Source = dec.Source
+	rec.PeerName = dec.PeerName
+	features := dec.Features
+	rec.Features = &features
+	if rec.BatchID == "" {
+		r.assignBatch(rec)
+	}
+	if features.AutoGet {
+		getCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		rid, err := r.client.AddReaction(getCtx, rec.MessageID, "Get")
+		cancel()
+		if err != nil {
+			r.logf("Get 表情失败（hook 将兜底） %s: %s", rec.MessageID, feishu.Sanitize(err.Error()))
+		} else {
+			rec.ReactionID = rid
+		}
+	}
+	switch rec.MsgType {
+	case "image", "file", "audio", "media", "video":
+		r.saveAttachment(ctx, rec)
+	case "interactive":
+		r.handleCard(ctx, rec)
+	case "post":
+		if rec.Text == "" {
+			rec.Text = "[富文本消息]"
+		}
+	}
+	added, err := r.inbox.Append(rec)
+	if err != nil {
+		r.logf("收件箱写入失败 %s: %s", rec.MessageID, err)
+		return false
+	}
+	if added {
+		r.mu.Lock()
+		if rec.ChatID != "" && rec.ChatType != "" {
+			r.knownChats[rec.ChatID] = rec.ChatType
+		}
+		r.mu.Unlock()
+		text := rec.Text
+		if len([]rune(text)) > 40 {
+			text = string([]rune(text)[:40])
+		}
+		r.logf("收件: %s → %s", rec.OpenID, text)
+	}
+	return added
+}
+
+func (r *Runner) storeAttachment(rec *inbox.Record, kind, name string, data []byte) string {
+	dir := filepath.Join(r.cfg.DataDir(), "attachments", rec.MessageID)
+	_ = os.MkdirAll(dir, 0o755)
+	safe := strings.ReplaceAll(filepath.Base(name), "\\", "")
+	if safe == "." || safe == "" {
+		safe = "attachment.bin"
+	}
+	dest := filepath.Join(dir, safe)
+	ext := filepath.Ext(safe)
+	stem := strings.TrimSuffix(safe, ext)
+	for n := 2; ; n++ {
+		if _, err := os.Stat(dest); os.IsNotExist(err) {
+			break
+		}
+		dest = filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, n, ext))
+	}
+	if err := os.WriteFile(dest, data, 0o644); err != nil {
+		return ""
+	}
+	recordPath := dest
+	if rel, err := filepath.Rel(filepath.Dir(r.cfg.Path), dest); err == nil && !strings.HasPrefix(rel, "..") {
+		recordPath = filepath.ToSlash(rel)
+	}
+	rec.Attachments = append(rec.Attachments, inbox.Attachment{Kind: kind, Name: name, Path: recordPath})
+	return dest
+}
+
+func (r *Runner) saveAttachment(ctx context.Context, rec *inbox.Record) {
+	kind := "file"
+	label := "附件"
+	switch rec.MsgType {
+	case "image":
+		kind, label = "image", "图片"
+	case "audio":
+		kind, label = "audio", "语音"
+	case "media", "video":
+		label = "视频"
+	case "file":
+		label = "文件"
+	}
+	key := rec.ImageKey
+	if key == "" {
+		key = rec.FileKey
+	}
+	if key == "" {
+		rec.Text += fmt.Sprintf("[%s消息，无附件 key]", label)
+		return
+	}
+	var data []byte
+	var name string
+	var err error
+	if kind == "image" {
+		data, name, err = r.client.DownloadImage(ctx, key, rec.MessageID)
+	} else {
+		data, name, err = r.client.DownloadFile(ctx, key, rec.MessageID)
+	}
+	if err != nil {
+		rec.Text += fmt.Sprintf("\n[附件下载失败：%s]", feishu.Sanitize(err.Error()))
+		r.logf("附件下载失败 %s: %s", rec.MessageID, feishu.Sanitize(err.Error()))
+		return
+	}
+	dest := r.storeAttachment(rec, kind, name, data)
+	rec.FileName = name
+	if rec.Text == "" {
+		switch kind {
+		case "image":
+			rec.Text = "[图片]"
+		case "audio":
+			rec.Text = "[语音]"
+		default:
+			rec.Text = fmt.Sprintf("[%s：%s]", label, name)
+		}
+	}
+	r.logf("附件已下载: %s (%d 字节)", dest, len(data))
+}
+
+func (r *Runner) handleCard(ctx context.Context, rec *inbox.Record) {
+	keys := append([]string(nil), rec.ImageKeys...)
+	fetched, err := r.client.GetMessage(ctx, rec.MessageID)
+	if err != nil {
+		note := fmt.Sprintf("[卡片原始内容回查失败：%s]", feishu.Sanitize(err.Error()))
+		if rec.Text != "" {
+			rec.Text += "\n" + note
+		} else {
+			rec.Text = note
+		}
+		r.logf("卡片回查失败 %s: %s", rec.MessageID, feishu.Sanitize(err.Error()))
+	} else {
+		if fetched.Text != "" {
+			rec.Text = fetched.Text
+		}
+		if len(fetched.ImageKeys) > 0 {
+			keys = fetched.ImageKeys
+			rec.ImageKeys = keys
+		}
+		if fetched.RawContent != "" {
+			rec.RawContent = fetched.RawContent
+		}
+	}
+	if rec.Text == "" {
+		rec.Text = "[卡片消息]"
+	}
+	for _, key := range keys {
+		data, name, err := r.client.DownloadImage(ctx, key, rec.MessageID)
+		if err != nil {
+			rec.Text += fmt.Sprintf("\n[卡片图片下载失败：%s]", feishu.Sanitize(err.Error()))
+			r.logf("卡片图片下载失败 %s: %s", rec.MessageID, feishu.Sanitize(err.Error()))
+			continue
+		}
+		dest := r.storeAttachment(rec, "image", name, data)
+		r.logf("卡片图片已下载: %s (%d 字节)", dest, len(data))
+	}
+}
+
+func (r *Runner) targetIsSelf(ctx context.Context, messageID string) (bool, string) {
+	r.mu.Lock()
+	if v, ok := r.targetSelfCache[messageID]; ok {
+		r.mu.Unlock()
+		return v, ""
+	}
+	r.mu.Unlock()
+	msg, err := r.client.GetMessage(ctx, messageID)
+	if err != nil {
+		return false, ""
+	}
+	isSelf := msg.OpenID != "" && msg.OpenID == r.cfg.Bridge.SelfOpenID
+	r.mu.Lock()
+	r.targetSelfCache[messageID] = isSelf
+	r.mu.Unlock()
+	return isSelf, msg.ChatID
+}
+
+func (r *Runner) processReaction(ctx context.Context, messageID *string, reactionType *larkim.Emoji, operatorType *string, userID *larkim.UserId, appID *string, actionTime *string, action string) {
+	target := derefStr(messageID)
+	if target == "" {
+		return
+	}
+	operator := ""
+	if userID != nil {
+		operator = derefStr(userID.OpenId)
+	}
+	if derefStr(operatorType) == "app" || derefStr(appID) == r.cfg.Feishu.AppID || operator == r.cfg.Bridge.SelfOpenID {
+		return
+	}
+	isSelf, chatID := r.targetIsSelf(ctx, target)
+	if !isSelf {
+		return
+	}
+	emoji := ""
+	if reactionType != nil {
+		emoji = derefStr(reactionType.EmojiType)
+	}
+	synthetic := fmt.Sprintf("reaction:%s:%s:%s:%s:%s", target, operator, emoji, action, derefStr(actionTime))
+	if r.inbox.Exists(synthetic) {
+		return
+	}
+	isOwner := r.cfg.IsOwner(operator) || len(r.cfg.Bridge.AllowOpenIDs) == 0
+	status := "new"
+	ignored := ""
+	if !isOwner {
+		status = "done"
+		ignored = "non-owner reaction"
+	}
+	rec := &inbox.Record{
+		MessageID: synthetic, ChatID: chatID, ChatType: "group", OpenID: operator,
+		MsgType: "reaction", Kind: "reaction", Text: fmt.Sprintf("[reaction] %s on %s", emoji, target),
+		Status: status, IgnoredReason: ignored, Source: "owner", SenderType: "user",
+		Attachments: []inbox.Attachment{},
+		Reaction:    &inbox.Reaction{EmojiType: emoji, OperatorOpenID: operator, TargetMessageID: target, Action: action, Command: r.cfg.Policy.ReactionCommands[emoji]},
+	}
+	if !isOwner {
+		rec.Source = "group_member"
+	}
+	_, _ = r.inbox.Append(rec)
+}
+
+func (r *Runner) processCardAction(ctx context.Context, event *callback.CardActionTriggerEvent) {
+	if event == nil || event.Event == nil {
+		return
+	}
+	ev := event.Event
+	operator := ""
+	if ev.Operator != nil {
+		operator = ev.Operator.OpenID
+	}
+	openMessageID := ""
+	chatID := ""
+	if ev.Context != nil {
+		openMessageID = ev.Context.OpenMessageID
+		chatID = ev.Context.OpenChatID
+	}
+	actionName := ""
+	actionTag := ""
+	var actionValue map[string]any
+	if ev.Action != nil {
+		actionName = ev.Action.Name
+		actionTag = ev.Action.Tag
+		actionValue = ev.Action.Value
+	}
+	rawAction, _ := json.Marshal(actionValue)
+	sum := sha256.Sum256([]byte(openMessageID + "|" + operator + "|" + actionName + "|" + string(rawAction)))
+	synthetic := "card:" + hex.EncodeToString(sum[:16])
+	if r.inbox.Exists(synthetic) {
+		return
+	}
+	isOwner := r.cfg.IsOwner(operator) || len(r.cfg.Bridge.AllowOpenIDs) == 0
+	status := "new"
+	ignored := ""
+	source := "owner"
+	if !isOwner {
+		status = "done"
+		ignored = "non-owner card action"
+		source = "group_member"
+	}
+	label := actionName
+	actionStr := ""
+	if v, ok := actionValue["action"]; ok {
+		actionStr = fmt.Sprint(v)
+	}
+	if label == "" {
+		label = actionStr
+	}
+	ca := &inbox.CardAction{ActionValue: actionValue, ActionName: actionName, ActionTag: actionTag, OperatorOpenID: operator, OpenMessageID: openMessageID, Token: ev.Token}
+	text := fmt.Sprintf("[card_action] %s", label)
+	// Stuck-card buttons: route as a stream decision for the main session.
+	// The bridge records the decision but never closes the task itself.
+	if action, streamID, ok := classifyStreamAction(actionStr); ok {
+		ca.StreamAction = action
+		ca.StreamID = streamID
+		if st, found := r.streams.Get(streamID); found {
+			ca.StreamInboxID = st.InboxMessageID
+			ca.StreamChatID = st.ChatID
+			text = fmt.Sprintf("[stream_action] %s stream_id=%s inbox_id=%s title=%s", action, streamID, st.InboxMessageID, st.Title)
+			if isOwner {
+				if err := r.streams.MarkStreamAction(streamID, action); err != nil {
+					r.logf("记录 stream 决策失败 %s: %v", streamID, err)
+				}
+			}
+		} else {
+			text = fmt.Sprintf("[stream_action] %s stream_id=%s（stream 未找到）", action, streamID)
+		}
+	}
+	rec := &inbox.Record{
+		MessageID: synthetic, ChatID: chatID, ChatType: "group", OpenID: operator,
+		MsgType: "interactive", Kind: "card_action", Text: text,
+		Status: status, IgnoredReason: ignored, Source: source, SenderType: "user",
+		Attachments: []inbox.Attachment{},
+		CardAction:  ca,
+	}
+	_, _ = r.inbox.Append(rec)
+}
+
+func derefStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}

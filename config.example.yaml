@@ -1,0 +1,33 @@
+feishu:
+  app_id: cli_xxx
+  app_secret: xxx
+  # domain: https://open.feishu.cn
+bridge:
+  inbox_path: ./data/inbox.jsonl
+  allow_open_ids:
+    - ou_xxx
+  self_open_id: ou_bot_xxx
+  self_name: 小满
+  peer_rules: []
+policy:
+  group_policy: allowlist
+  allow_bots: mentions
+  collective_names: ["你们几个", "大家"]
+  reaction_commands:
+    OK: confirm
+    ThumbsDown: cancel
+batch:
+  quiet_ms: 3000
+  max_ms: 10000
+stream:
+  min_interval_ms: 1000
+  max_updates: 200
+  # 轮次进展与卡死判定（worker 用 bridge progress / heartbeat 上报）
+  warn_after_seconds: 300       # 5 分钟无进展进预警
+  stuck_after_seconds: 600      # 10 分钟判卡死
+  heartbeat_stale_seconds: 120  # 心跳超过 2 分钟视为无响应
+  stuck_heartbeat_seconds: 300  # 卡死还要求心跳超过 5 分钟
+  watch_interval_seconds: 15
+  stuck_alert_chat: ""          # 空 = allow_open_ids 第一人的私聊
+dedup:
+  window_hours: 24

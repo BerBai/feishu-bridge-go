@@ -1,0 +1,63 @@
+# Operations
+
+The Go bridge is protocol-compatible with the Python bridge: inbox and outbox JSONL records only gain optional fields. Card outbox entries keep a readable text fallback for rollback.
+
+## Runtime files
+
+All runtime files live in the configured data directory (the inbox file's directory unless `bridge.data_dir` is set):
+
+- `inbox.jsonl` / `outbox.jsonl` — compatible JSONL protocol.
+- `dedup.log` — 24-hour persistent deduplication index.
+- `health.json` — listen heartbeat, written every 10 seconds.
+- `token_cache.json` — tenant token cache, mode `0600`.
+- `streams.json` — streaming card state.
+- `policy_state.json` — per-chat bot streak counters.
+- `api_usage.json` — local monthly API call estimate shown by `doctor`.
+- `listen.lock` — single-instance lock shared with the Python bridge semantics.
+
+## Setup
+
+Create a new test or production app with the official one-click flow:
+
+```bash
+bridge --config /path/to/config.yaml setup --name 小满
+```
+
+Use `--update` for an existing app and `--group-msg` only when group history backfill permission (`im:message.group_msg`) is approved. Setup backs up an existing config, writes the new config with mode `0600`, locks the scanner as owner, fetches the bot identity, and runs a private-chat plus card-button self-test unless `--skip-self-test` is given. If a listener already holds `listen.lock`, setup skips the temporary listener instead of competing for messages.
+
+## Switch checklist
+
+Do not switch while the Python listener and Go listener would run against the same app at the same time. Feishu long connections are cluster-mode: only one client receives a given event.
+
+1. Confirm the Go build passes `go test ./...` and `bridge doctor` with the target config.
+2. Update restart/watchdog scripts before starting Go listen:
+   - stop matching only the Python process name (`muse_feishu_bridge.cli listen`);
+   - prefer `health.json` freshness (`updated_at` within 120 seconds) for liveness;
+   - keep the same `listen.lock` single-instance guard.
+3. Stop the Python listener.
+4. Inspect the outbox. Let queued entries drain, or let the Go sender adopt them; do not leave a stale `sending` claim owned by a dead Python sender unexamined.
+5. Start `bridge --config /path/to/config.yaml listen` under the restart wrapper.
+6. Switch the hook poller to:
+
+   ```bash
+   bridge --config /path/to/config.yaml hook-poll --state-dir ~/hooks/state/feishu-inbox
+   ```
+
+7. Sync worker instructions for Go-only behavior:
+   - streaming cards replace progress heartbeat messages for long tasks;
+   - `kind=card_action` and `kind=reaction` inbox records wake the worker;
+   - completion still means a confirmed send (`已发送…message_id=`) plus Get removal, never a DONE reaction.
+   - long tasks report rounds with `bridge progress --stream <id> --round N --phase <phase> --detail <text>` and liveness with `bridge heartbeat --stream <id>`; declare `--quiet-until <seconds>` before long waits (subagent/browser/scan) so the stuck watchdog does not false-alarm;
+   - stuck cards carry retry/abandon buttons: clicks arrive as `kind=card_action` with `card_action.stream_action=retry|abandon` and `stream_inbox_id` pointing at the original task. The bridge never closes the task itself — the main session decides.
+8. Verify private chat, group mention, peer bot, non-designated group message, card button, reaction command, streaming card, and disconnect recovery.
+9. Verify stuck detection on the test app: open a stream, stop reporting, expect warn card at 5m, stuck card + one private alert at 10m, recovery after a fresh `progress`, and the abandon button waking the worker.
+
+## Stuck detection
+
+`listen` scans open streams every `stream.watch_interval_seconds` (default 15s). Verdicts use progress/heartbeat ages only — card PATCH failures never count as stuck. Defaults: warn at 300s without progress (heartbeat stale >120s), stuck at 600s (heartbeat >300s); a fresh heartbeat or an active `quiet-until` downgrades to "slow" (card note, no alert). Entering stuck sends one private alert (repeat at most every 10m, suppressed after a retry/abandon click); recovery sends one notice. Alerts go to `stream.stuck_alert_chat`, or the first allowlisted user's latest private chat. `doctor` prints thresholds plus open/stuck stream counts and the longest no-progress age.
+
+## Rollback
+
+Stop the Go listener and restart the Python listener from `backup/local-2026-12-17`. Both versions read the same inbox/outbox files; queued card entries degrade to their text fallback under the Python sender. Before rollback, drain or explicitly account for queued `stream_*` entries because the Python sender cannot patch streaming cards.
+
+Rollback triggers: within the first hour, any missed message, duplicate send, wrong Get reaction, or card callback failure that cannot be explained by Feishu-side permissions.
