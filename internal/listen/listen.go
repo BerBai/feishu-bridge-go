@@ -35,6 +35,10 @@ type Health struct {
 	LastEventAt      float64  `json:"last_event_at"`
 	Reconnects       int      `json:"reconnects"`
 	UpdatedAt        float64  `json:"updated_at"`
+	// NotConnectedSince 是 WS 离开 connected 状态的起始时刻（unix 秒），connected 时为 0。
+	// 看门狗据此判断「进程活着但连接已死」，不能只看 UpdatedAt 新鲜度——
+	// healthLoop 每 10 秒无条件刷新 UpdatedAt，连接死了它也新鲜（2026-12-17 71 分钟断线根因）。
+	NotConnectedSince float64 `json:"not_connected_since,omitempty"`
 	ExitReason       string   `json:"exit_reason,omitempty"`
 	BackfillDegraded []string `json:"backfill_degraded,omitempty"`
 }
@@ -61,11 +65,13 @@ type Runner struct {
 	streams *streamstate.Store
 	Logf    func(format string, args ...any)
 
-	mu               sync.Mutex
-	health           Health
-	reconnectingFrom time.Time
-	disconnectedFrom time.Time
-	consecutiveErrs  int
+	mu sync.Mutex
+	health Health
+	// notConnectedSince 记录 WS 最近一次离开 connected 的时刻，只在状态迁移时设置，
+	// 重复的 reconnecting/disconnected 回调不得重置它——SDK 重连重试会反复触发
+	// OnReconnecting，重置计时会让自退永远等不到阈值（2026-12-17 71 分钟断线根因之一）。
+	notConnectedSince time.Time
+	consecutiveErrs   int
 	backfilling      atomic.Bool
 	knownChats       map[string]string
 	batches          map[string]*batchWindow
@@ -111,6 +117,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	defer lock.Release()
 	_, _ = fmt.Fprintf(lock.File(), "%d", os.Getpid())
+
+	// 启动即视为未连接：若 SDK 回调迟迟不来（连 Ready 都没有），自退计时照样走。
+	r.mu.Lock()
+	r.notConnectedSince = time.Now()
+	r.mu.Unlock()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -171,8 +182,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.health.WSState = "connected"
 			r.health.LastFrameAt = nowFloat()
 			r.consecutiveErrs = 0
-			r.reconnectingFrom = time.Time{}
-			r.disconnectedFrom = time.Time{}
+			r.notConnectedSince = time.Time{}
 			r.mu.Unlock()
 			r.writeHealth()
 			r.logf("飞书长连接已连接")
@@ -182,6 +192,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.mu.Lock()
 			r.consecutiveErrs++
 			r.health.LastFrameAt = nowFloat()
+			if r.health.WSState != "connected" {
+				r.markNotConnectedLocked()
+			}
 			r.mu.Unlock()
 			r.logf("飞书长连接错误: %s", feishu.Sanitize(err.Error()))
 			r.writeHealth()
@@ -190,7 +203,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.mu.Lock()
 			r.health.WSState = "reconnecting"
 			r.health.Reconnects++
-			r.reconnectingFrom = time.Now()
+			r.markNotConnectedLocked()
 			r.mu.Unlock()
 			r.writeHealth()
 		},
@@ -199,8 +212,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.health.WSState = "connected"
 			r.health.LastFrameAt = nowFloat()
 			r.consecutiveErrs = 0
-			r.reconnectingFrom = time.Time{}
-			r.disconnectedFrom = time.Time{}
+			r.notConnectedSince = time.Time{}
 			r.mu.Unlock()
 			r.writeHealth()
 			go r.backfill(runCtx)
@@ -208,7 +220,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		OnDisconnected: func() {
 			r.mu.Lock()
 			r.health.WSState = "disconnected"
-			r.disconnectedFrom = time.Now()
+			r.markNotConnectedLocked()
 			r.mu.Unlock()
 			r.writeHealth()
 		},
@@ -246,17 +258,22 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 }
 
+// markNotConnectedLocked 在 WS 离开 connected 时打点；已打点则不重置，
+// 避免 SDK 重连重试反复触发回调把自退计时无限推迟。调用方须持有 r.mu。
+func (r *Runner) markNotConnectedLocked() {
+	if r.notConnectedSince.IsZero() {
+		r.notConnectedSince = time.Now()
+	}
+}
+
 func (r *Runner) selfExitReason() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.consecutiveErrs >= 5 {
 		return "consecutive_ws_errors>=5"
 	}
-	if !r.reconnectingFrom.IsZero() && time.Since(r.reconnectingFrom) > 90*time.Second {
-		return "reconnecting_over_90s"
-	}
-	if !r.disconnectedFrom.IsZero() && time.Since(r.disconnectedFrom) > 90*time.Second {
-		return "disconnected_over_90s"
+	if !r.notConnectedSince.IsZero() && time.Since(r.notConnectedSince) > 120*time.Second {
+		return "not_connected_over_120s"
 	}
 	return ""
 }
@@ -296,6 +313,11 @@ func (r *Runner) writeHealth() {
 	h := r.health
 	h.PID = os.Getpid()
 	h.UpdatedAt = nowFloat()
+	if r.notConnectedSince.IsZero() {
+		h.NotConnectedSince = 0
+	} else {
+		h.NotConnectedSince = float64(r.notConnectedSince.UnixNano()) / 1e9
+	}
 	r.mu.Unlock()
 	b, err := json.Marshal(h)
 	if err != nil {

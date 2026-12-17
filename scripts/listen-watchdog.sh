@@ -1,17 +1,79 @@
 #!/usr/bin/env bash
-# Go 桥看门狗：health.json 新鲜度判活（>120s 假死），不在则拉起 run_listen
+# Go 桥看门狗：按连接状态判活，不只看 health 新鲜度。
+# 2026-12-17 71 分钟断线教训：healthLoop 每 10 秒无条件刷新 updated_at，
+# 进程活着但 WS 已死时旧判活永远「新鲜」；且旧逻辑在 health 过期但进程在时
+# 无限「等待自愈」。新判活三条：
+#   1. health 新鲜且 ws_state=connected → 健康，退出。
+#   2. ws_state 非 connected 且 not_connected_since 超 180 秒 → 杀 listen 进程，
+#      run_listen 自重启循环会在 10 秒后重拉（listen 自身 120 秒自退是第一道，这里兜底）。
+#   3. health 过期（>120 秒）：进程在则杀进程待重拉，进程不在则拉起 run_listen。
 set -u
 HEALTH="$HOME/workspace/muse-feishu-bridge/data/health.json"
 LOG="$HOME/workspace/muse-feishu-bridge/data/listen-go.log"
 now=$(date +%s)
-fresh=0
+
+pid=0; ws_state=""; upd=0; ncs=0
 if [ -f "$HEALTH" ]; then
-  upd=$(python3 -c "import json;print(int(json.load(open('$HEALTH'))['updated_at']))" 2>/dev/null || echo 0)
-  [ $((now-upd)) -le 120 ] && fresh=1
+  read -r pid ws_state upd ncs <<EOF
+$(python3 -c "
+import json
+try:
+    h = json.load(open('$HEALTH'))
+    print(int(h.get('pid') or 0), h.get('ws_state') or '', int(h.get('updated_at') or 0), int(h.get('not_connected_since') or 0))
+except Exception:
+    print(0, '', 0, 0)
+" 2>/dev/null || echo "0  0 0")
+EOF
 fi
-if [ "$fresh" = 1 ]; then exit 0; fi
-if pgrep -f '[r]un_listen.sh' >/dev/null 2>&1 && pgrep -f '[b]ridge .*listen' >/dev/null 2>&1; then
-  echo "$(date '+%F %T') watchdog: health 过期但进程在，等待自愈" >>"$LOG"; exit 0
+fresh=0
+[ $((now-upd)) -le 120 ] && fresh=1
+
+kill_listen() {
+  # 只杀 health.json 记录的 pid，且确认其 cmdline 是 bridge listen，避免误杀。
+  if [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then
+    if tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q "listen"; then
+      kill "$pid" 2>/dev/null || true
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if [ "$fresh" = 1 ] && [ "$ws_state" = "connected" ]; then exit 0; fi
+
+if [ "$fresh" = 1 ] && [ "$ws_state" != "connected" ]; then
+  # 连接非 connected：有 not_connected_since 时按时长判；旧二进制无此字段时，
+  # disconnected/reconnecting 直接按假死处理（自退本应在 120 秒内发生）。
+  if [ "$ncs" -gt 0 ]; then
+    if [ $((now-ncs)) -gt 180 ]; then
+      if kill_listen; then
+        echo "$(date '+%F %T') watchdog: ws_state=$ws_state 已持续 $((now-ncs))s，杀 listen(pid=$pid) 待重拉" >>"$LOG"
+      else
+        echo "$(date '+%F %T') watchdog: ws_state=$ws_state 已持续 $((now-ncs))s，但 pid=$pid 不可杀，拉起 run_listen" >>"$LOG"
+        nohup bash "$HOME/workspace/feishu-bridge-go/scripts/run_listen.sh" >/dev/null 2>&1 &
+      fi
+    fi
+    exit 0
+  fi
+  case "$ws_state" in
+    disconnected|reconnecting)
+      if kill_listen; then
+        echo "$(date '+%F %T') watchdog: ws_state=$ws_state 且无 not_connected_since，杀 listen(pid=$pid) 待重拉" >>"$LOG"
+      fi
+      exit 0
+      ;;
+  esac
+  exit 0
+fi
+
+# health 过期或缺失
+if pgrep -f '[b]ridge .*listen' >/dev/null 2>&1; then
+  if kill_listen; then
+    echo "$(date '+%F %T') watchdog: health 过期($((now-upd))s)但进程在，杀 listen(pid=$pid) 待重拉" >>"$LOG"
+    exit 0
+  fi
+  echo "$(date '+%F %T') watchdog: health 过期且进程在但 pid 不可杀，等待下一轮" >>"$LOG"
+  exit 0
 fi
 echo "$(date '+%F %T') watchdog: listen 不在/假死，已拉起" >>"$LOG"
 nohup bash "$HOME/workspace/feishu-bridge-go/scripts/run_listen.sh" >/dev/null 2>&1 &
