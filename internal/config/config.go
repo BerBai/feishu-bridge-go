@@ -82,8 +82,13 @@ func defaults() Config {
 			CollectiveNames:  []string{"你们几个", "大家"},
 			ReactionCommands: map[string]string{"OK": "confirm", "ThumbsDown": "cancel"},
 		},
-		Batch:  Batch{QuietMS: 3000, MaxMS: 10000},
-		Stream: Stream{MinIntervalMS: 1000, MaxUpdates: 200, WarnAfterSeconds: 300, StuckAfterSeconds: 600, HeartbeatStaleSeconds: 120, StuckHeartbeatSeconds: 300, WatchIntervalSeconds: 15},
+		Batch: Batch{QuietMS: 3000, MaxMS: 10000},
+		// Stuck defaults match agent reality (2026-12-17): a worker
+		// blocked in a long tool/subagent/browser call cannot emit
+		// progress or heartbeat, so 5m/10m false-alarmed twice in one
+		// evening. Warn (card note only) at 10m, stuck (alert) at 20m;
+		// waiting phases scale or exempt in streamstate.Evaluate.
+		Stream: Stream{MinIntervalMS: 1000, MaxUpdates: 200, WarnAfterSeconds: 600, StuckAfterSeconds: 1200, HeartbeatStaleSeconds: 180, StuckHeartbeatSeconds: 600, WatchIntervalSeconds: 15},
 		Dedup:  Dedup{WindowHours: 24},
 	}
 }
@@ -236,18 +241,18 @@ func (c *Config) normalize() error {
 		c.Stream.MaxUpdates = 200
 	}
 	if c.Stream.WarnAfterSeconds <= 0 {
-		c.Stream.WarnAfterSeconds = 300
+		c.Stream.WarnAfterSeconds = 600
 	}
 	if c.Stream.StuckAfterSeconds <= c.Stream.WarnAfterSeconds {
 		c.Stream.StuckAfterSeconds = c.Stream.WarnAfterSeconds * 2
 	}
 	if c.Stream.HeartbeatStaleSeconds <= 0 {
-		c.Stream.HeartbeatStaleSeconds = 120
+		c.Stream.HeartbeatStaleSeconds = 180
 	}
 	if c.Stream.StuckHeartbeatSeconds <= c.Stream.HeartbeatStaleSeconds {
 		c.Stream.StuckHeartbeatSeconds = c.Stream.HeartbeatStaleSeconds * 2
-		if c.Stream.StuckHeartbeatSeconds < 300 {
-			c.Stream.StuckHeartbeatSeconds = 300
+		if c.Stream.StuckHeartbeatSeconds < 600 {
+			c.Stream.StuckHeartbeatSeconds = 600
 		}
 	}
 	if c.Stream.WatchIntervalSeconds <= 0 {

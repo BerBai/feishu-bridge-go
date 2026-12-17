@@ -50,7 +50,7 @@ Do not switch while the Python listener and Go listener would run against the sa
    - long tasks report rounds with `bridge progress --stream <id> --round N --phase <phase> --detail <text>` and liveness with `bridge heartbeat --stream <id>`; declare `--quiet-until <seconds>` before long waits (subagent/browser/scan) so the stuck watchdog does not false-alarm;
    - stuck cards carry retry/abandon buttons: clicks arrive as `kind=card_action` with `card_action.stream_action=retry|abandon` and `stream_inbox_id` pointing at the original task. The bridge never closes the task itself — the main session decides.
 8. Verify private chat, group mention, peer bot, non-designated group message, card button, reaction command, streaming card, and disconnect recovery.
-9. Verify stuck detection on the test app: open a stream, stop reporting, expect warn card at 5m, stuck card + one private alert at 10m, recovery after a fresh `progress`, and the abandon button waking the worker.
+9. Verify stuck detection on the test app: open a stream, stop reporting, expect warn card at 10m, stuck card + one private alert at 20m, recovery after a fresh `progress`, and the abandon button waking the worker. Also verify a `waiting_user` stream is never judged stuck and a `waiting_subagent` stream warns at 20m, not 10m.
 
 ## Doc reading (doc-read)
 
@@ -71,7 +71,7 @@ Required tenant scopes: `docx:document:readonly`, `wiki:wiki:readonly`, `sheets:
 
 ## Stuck detection
 
-`listen` scans open streams every `stream.watch_interval_seconds` (default 15s). Verdicts use progress/heartbeat ages only — card PATCH failures never count as stuck. Defaults: warn at 300s without progress (heartbeat stale >120s), stuck at 600s (heartbeat >300s); a fresh heartbeat or an active `quiet-until` downgrades to "slow" (card note, no alert). Entering stuck sends one private alert (repeat at most every 10m, suppressed after a retry/abandon click); recovery sends one notice. Alerts go to `stream.stuck_alert_chat`, or the first allowlisted user's latest private chat. `doctor` prints thresholds plus open/stuck stream counts and the longest no-progress age.
+`listen` scans open streams every `stream.watch_interval_seconds` (default 15s). Verdicts use progress/heartbeat ages only — card PATCH failures never count as stuck. Defaults (retuned 2026-12-17 after two same-evening false alarms: a worker blocked in a long tool/subagent/browser call cannot emit progress or an independent heartbeat, so the old 5m/10m thresholds misjudged live work): warn at 600s without progress (heartbeat stale >180s; card note only, no private alert), stuck at 1200s (heartbeat >600s). Judging is phase-aware: `waiting_subagent`/`browser` thresholds double, `waiting_user` is exempt (the task waits on the owner). A fresh heartbeat or an active `quiet-until` downgrades to "slow" (card note, no alert); when a quiet window expires, the warn→stuck ramp restarts at the quiet deadline instead of jumping straight to stuck. Card/alert wording claims a stopped heartbeat only when an independent heartbeat (one arriving after the last progress) actually existed. A restarted listener grants streams whose last progress predates the restart a 600s grace before escalating them. Entering stuck sends one private alert (repeat at most every 10m, suppressed after a retry/abandon click); recovery sends one notice. Alerts go to `stream.stuck_alert_chat`, or the first allowlisted user's latest private chat. `doctor` prints thresholds plus open/stuck stream counts and the longest no-progress age.
 
 ## Rollback
 

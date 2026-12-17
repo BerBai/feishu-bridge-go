@@ -65,7 +65,7 @@ func cmdDoctor(configPath string, args []string) int {
 	}
 	fmt.Printf("policy: group_policy=%s allow_bots=%s collective_names=%s reaction_commands=%s\n", cfg.Policy.GroupPolicy, cfg.Policy.AllowBots, strings.Join(cfg.Policy.CollectiveNames, ","), formatReactionCommands(cfg.Policy.ReactionCommands))
 	fmt.Printf("batch: quiet_ms=%d max_ms=%d\n", cfg.Batch.QuietMS, cfg.Batch.MaxMS)
-	fmt.Printf("stream: min_interval_ms=%d max_updates=%d warn_after_seconds=%d stuck_after_seconds=%d heartbeat_stale_seconds=%d watch_interval_seconds=%d\n", cfg.Stream.MinIntervalMS, cfg.Stream.MaxUpdates, cfg.Stream.WarnAfterSeconds, cfg.Stream.StuckAfterSeconds, cfg.Stream.HeartbeatStaleSeconds, cfg.Stream.WatchIntervalSeconds)
+	fmt.Printf("stream: min_interval_ms=%d max_updates=%d warn_after_seconds=%d stuck_after_seconds=%d heartbeat_stale_seconds=%d stuck_heartbeat_seconds=%d watch_interval_seconds=%d\n", cfg.Stream.MinIntervalMS, cfg.Stream.MaxUpdates, cfg.Stream.WarnAfterSeconds, cfg.Stream.StuckAfterSeconds, cfg.Stream.HeartbeatStaleSeconds, cfg.Stream.StuckHeartbeatSeconds, cfg.Stream.WatchIntervalSeconds)
 	printOpenStreams(cfg)
 	fmt.Printf("dedup: window_hours=%d\n", cfg.Dedup.WindowHours)
 	printHealth(cfg)

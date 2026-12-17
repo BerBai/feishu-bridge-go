@@ -68,7 +68,7 @@ bridge:
 	if cfg.Stream.MinIntervalMS != 1000 || cfg.Stream.MaxUpdates != 200 {
 		t.Errorf("Stream = %+v", cfg.Stream)
 	}
-	if cfg.Stream.WarnAfterSeconds != 300 || cfg.Stream.StuckAfterSeconds != 600 || cfg.Stream.HeartbeatStaleSeconds != 120 || cfg.Stream.StuckHeartbeatSeconds != 300 || cfg.Stream.WatchIntervalSeconds != 15 {
+	if cfg.Stream.WarnAfterSeconds != 600 || cfg.Stream.StuckAfterSeconds != 1200 || cfg.Stream.HeartbeatStaleSeconds != 180 || cfg.Stream.StuckHeartbeatSeconds != 600 || cfg.Stream.WatchIntervalSeconds != 15 {
 		t.Errorf("Stream watchdog defaults = %+v", cfg.Stream)
 	}
 	if cfg.Dedup.WindowHours != 24 {

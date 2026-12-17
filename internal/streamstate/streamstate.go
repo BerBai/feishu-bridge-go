@@ -400,8 +400,39 @@ type Eval struct {
 	Level        int // 0 normal, 1 warn, 2 stuck
 	Slow         bool
 	Quiet        bool
-	ProgressAge  time.Duration
+	ProgressAge  time.Duration // raw silence since last progress (display)
 	HeartbeatAge time.Duration
+	// EffectiveAge is the silence used for judging: after a declared
+	// quiet window expires, the warn->stuck ramp restarts from the
+	// quiet deadline instead of jumping straight to stuck.
+	EffectiveAge time.Duration
+	// HeartbeatIndependent is true only when a heartbeat arrived after
+	// the last progress. Workers blocked in a long tool call cannot
+	// emit heartbeats, so heartbeat==progress must not be reported as
+	// "heartbeat stopped" (2026-12-17 false-alarm lesson).
+	HeartbeatIndependent bool
+	// WaitingUser marks phase=waiting_user: the task waits on the
+	// owner, so silence is never judged warn/stuck.
+	WaitingUser bool
+	// RestartGrace is set by the watcher (not Evaluate) while a
+	// freshly restarted listener gives pre-restart streams a grace
+	// window before judging them again.
+	RestartGrace bool
+}
+
+// phaseThresholds scales the base thresholds by phase. Long waits
+// (subagent/browser) legitimately stay silent far longer than a tool
+// round; waiting_user is exempt because the ball is in the owner's
+// court, not the worker's.
+func phaseThresholds(phase string, th Thresholds) (warn, stuck, hbStale, hbStuck time.Duration, exempt bool) {
+	switch phase {
+	case "waiting_user":
+		return 0, 0, 0, 0, true
+	case "waiting_subagent", "browser":
+		return th.WarnAfter * 2, th.StuckAfter * 2, th.HeartbeatStale * 2, th.StuckHeartbeat * 2, false
+	default:
+		return th.WarnAfter, th.StuckAfter, th.HeartbeatStale, th.StuckHeartbeat, false
+	}
 }
 
 // Evaluate judges progress/heartbeat ages only. Card PATCH success is
@@ -423,15 +454,42 @@ func Evaluate(st *Stream, th Thresholds, now float64) Eval {
 	if heartbeatAge < 0 {
 		heartbeatAge = 0
 	}
-	ev := Eval{ProgressAge: progressAge, HeartbeatAge: heartbeatAge, Quiet: st.QuietUntil > now}
-	if progressAge <= th.WarnAfter {
-		return ev
+	ev := Eval{
+		ProgressAge: progressAge, HeartbeatAge: heartbeatAge,
+		Quiet: st.QuietUntil > now, EffectiveAge: progressAge,
+		HeartbeatIndependent: lastHeartbeat > lastProgress+1,
 	}
-	if ev.Quiet || heartbeatAge <= th.HeartbeatStale {
+	warn, stuck, hbStale, hbStuck, exempt := phaseThresholds(st.Phase, th)
+	if exempt {
+		ev.WaitingUser = true
 		ev.Slow = true
 		return ev
 	}
-	if progressAge > th.StuckAfter && heartbeatAge > th.StuckHeartbeat {
+	// Quiet ramp: silence until QuietUntil was declared normal, so the
+	// judging clock restarts there — warn at QuietUntil, stuck one
+	// (stuck-warn) later — instead of expiring straight into stuck.
+	if st.QuietUntil > lastProgress && warn > 0 {
+		if rampStart := st.QuietUntil - warn.Seconds(); rampStart > lastProgress {
+			eff := time.Duration((now - rampStart) * float64(time.Second))
+			if eff < 0 {
+				eff = 0
+			}
+			ev.EffectiveAge = eff
+		}
+	}
+	if ev.EffectiveAge <= warn {
+		// Inside a declared quiet window the raw silence may already
+		// exceed warn; surface that as Slow (card note), not warn.
+		if ev.Quiet && progressAge > warn {
+			ev.Slow = true
+		}
+		return ev
+	}
+	if ev.Quiet || heartbeatAge <= hbStale {
+		ev.Slow = true
+		return ev
+	}
+	if ev.EffectiveAge > stuck && heartbeatAge > hbStuck {
 		ev.Level = 2
 		return ev
 	}

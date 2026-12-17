@@ -17,13 +17,21 @@ import (
 // stuckRepeatAlertSeconds is the minimum gap between repeat stuck alerts.
 const stuckRepeatAlertSeconds = 600.0
 
+// restartGraceSeconds is how long a freshly started watcher refrains
+// from escalating streams that were already open before the restart:
+// a deploy/restart interrupts workers, and judging their pre-restart
+// silence immediately re-creates the false stuck verdicts of
+// 2026-12-17. Streams already stuck before the restart keep judging.
+const restartGraceSeconds = 600.0
+
 type streamWatcher struct {
-	cfg     *config.Config
-	streams *streamstate.Store
-	outbox  *outbox.Store
-	inbox   *inbox.Store
-	logf    func(format string, args ...any)
-	now     func() float64
+	cfg       *config.Config
+	streams   *streamstate.Store
+	outbox    *outbox.Store
+	inbox     *inbox.Store
+	logf      func(format string, args ...any)
+	now       func() float64
+	startedAt float64 // watcher start (restart grace baseline); 0 disables
 }
 
 func (r *Runner) streamWatchLoop(ctx context.Context) {
@@ -31,7 +39,7 @@ func (r *Runner) streamWatchLoop(ctx context.Context) {
 	if interval <= 0 {
 		interval = 15 * time.Second
 	}
-	w := &streamWatcher{cfg: r.cfg, streams: r.streams, outbox: r.outbox, inbox: r.inbox, logf: r.logf, now: nowFloat}
+	w := &streamWatcher{cfg: r.cfg, streams: r.streams, outbox: r.outbox, inbox: r.inbox, logf: r.logf, now: nowFloat, startedAt: nowFloat()}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -66,6 +74,20 @@ func (w *streamWatcher) tick() {
 func (w *streamWatcher) check(st *streamstate.Stream, now float64) {
 	th := w.thresholds()
 	ev := streamstate.Evaluate(st, th, now)
+
+	// Restart grace: do not escalate a stream whose last progress
+	// predates this watcher's start until the grace window passes.
+	if w.startedAt > 0 && now-w.startedAt < restartGraceSeconds && ev.Level > 0 && st.StuckLevel < 2 {
+		lastProg := st.LastProgressAt
+		if lastProg == 0 {
+			lastProg = st.CreatedAt
+		}
+		if lastProg < w.startedAt {
+			ev.Level = 0
+			ev.Slow = true
+			ev.RestartGrace = true
+		}
+	}
 
 	// The inbox record is the source of truth for completion: once it is
 	// done (worker replied, possibly via a normal reply instead of
@@ -172,8 +194,18 @@ func (w *streamWatcher) sendAlert(text string) {
 	}
 }
 
+// heartbeatClause only claims a stopped heartbeat when an independent
+// heartbeat actually existed; otherwise heartbeat==last progress and
+// the claim would mislead (workers in long tool calls cannot heartbeat).
+func heartbeatClause(ev streamstate.Eval) string {
+	if ev.HeartbeatIndependent {
+		return "、独立心跳已停止"
+	}
+	return ""
+}
+
 func (w *streamWatcher) alertStuck(st *streamstate.Stream, ev streamstate.Eval) {
-	w.sendAlert(fmt.Sprintf("🛑 任务已判定卡死：%s 第 %d 轮 · 已 %d 分钟无进展、心跳已停止。任务未自动关闭，流式卡上有「重试/放弃」按钮，也可直接回复我处理。stream_id=%s", streamLabel(st), maxInt(st.Round, 1), int(ev.ProgressAge.Minutes()), st.ID))
+	w.sendAlert(fmt.Sprintf("🛑 任务已判定卡死：%s 第 %d 轮 · 已 %d 分钟无进展%s。任务未自动关闭，流式卡上有「重试/放弃」按钮，也可直接回复我处理。stream_id=%s", streamLabel(st), maxInt(st.Round, 1), int(ev.ProgressAge.Minutes()), heartbeatClause(ev), st.ID))
 }
 
 func streamLabel(st *streamstate.Stream) string {
@@ -239,7 +271,9 @@ func RenderStreamCard(st *streamstate.Stream, ev streamstate.Eval, now, recovere
 	template := "blue"
 	switch ev.Level {
 	case 1:
-		title = "⚠️ 可能卡住"
+		// Warn is a soft observation state (card only, no private
+		// alert): keep the wording observational, not alarming.
+		title = "⏳ 较久无新进展"
 		template = "orange"
 	case 2:
 		title = "🛑 已判定卡死"
@@ -261,12 +295,17 @@ func RenderStreamCard(st *streamstate.Stream, ev streamstate.Eval, now, recovere
 	case recoveredGapSeconds > 0:
 		body.WriteString(fmt.Sprintf("\n\n已恢复（中断约 %d 分钟）。", gapMinutes(recoveredGapSeconds)))
 	case ev.Level == 2:
-		body.WriteString(fmt.Sprintf("\n\n已 %d 分钟无进展、心跳已停止。任务未自动关闭，等你决定：重试 / 放弃 / 我接管。", progressMinutes))
+		body.WriteString(fmt.Sprintf("\n\n已 %d 分钟无进展%s。任务未自动关闭，等你决定：重试 / 放弃 / 我接管。", progressMinutes, heartbeatClause(ev)))
 	case ev.Level == 1:
-		body.WriteString(fmt.Sprintf("\n\n已 %d 分钟无新进展（上轮：第 %d 轮 · %s）。心跳已停止，继续观察中。", progressMinutes, maxInt(st.Round, 1), phaseLabel(st.Phase)))
+		body.WriteString(fmt.Sprintf("\n\n已 %d 分钟无新进展（上轮：第 %d 轮 · %s）%s。继续观察中，长时间无进展会再提醒。", progressMinutes, maxInt(st.Round, 1), phaseLabel(st.Phase), heartbeatClause(ev)))
+	case ev.WaitingUser:
+		body.WriteString("\n\n等待你确认中，不计入超时判定。")
 	case ev.Slow:
 		reason := "心跳正常"
-		if ev.Quiet {
+		switch {
+		case ev.RestartGrace:
+			reason = "桥刚重启，宽限观察中"
+		case ev.Quiet:
 			reason = "已声明等待"
 		}
 		body.WriteString(fmt.Sprintf("\n\n仍在运行 · 上轮已 %d 分钟（%s）。", progressMinutes, reason))

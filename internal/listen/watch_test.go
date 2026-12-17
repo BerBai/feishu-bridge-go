@@ -105,8 +105,11 @@ func TestWatchWarnOnceThenStuckAlertsOnce(t *testing.T) {
 	if countKind(recs, "stream_update", "card") != 1 {
 		t.Fatalf("预警应渲染一次卡片: %+v", recs)
 	}
-	if !strings.Contains(recs[0].Text, "可能卡住") {
+	if !strings.Contains(recs[0].Text, "较久无新进展") {
 		t.Fatalf("预警卡文案不对: %s", recs[0].Text)
+	}
+	if strings.Contains(recs[0].Text, "心跳已停止") {
+		t.Fatalf("无独立心跳时预警卡不应声称心跳已停止: %s", recs[0].Text)
 	}
 	// Same state again: no duplicate render, no alert yet.
 	f.ageStream(15)
@@ -341,6 +344,88 @@ func TestWatchInboxDoneStopsJudging(t *testing.T) {
 	}
 	if open := f.streams.ListOpen(); len(open) != 0 {
 		t.Fatalf("不应有未关闭的流: %d", len(open))
+	}
+}
+
+func TestWatchWaitingUserNeverStuck(t *testing.T) {
+	f := newWatchFixture(t)
+	if _, err := f.streams.MarkProgress(f.stream.ID, streamstate.ProgressUpdate{Round: 2, Phase: "waiting_user", Detail: "等确认"}, 300_000_000_000); err != nil {
+		t.Fatal(err)
+	}
+	f.ageStream(3600) // 1h silence while waiting on the owner
+	f.tick()
+	st := f.reload(t)
+	if st.StuckLevel != 0 || !st.Slow {
+		t.Fatalf("等待用户不应判卡死: level=%d slow=%v", st.StuckLevel, st.Slow)
+	}
+	for _, r := range f.outboxRecords(t) {
+		if strings.Contains(r.Text, "已判定卡死") {
+			t.Fatalf("等待用户不应告警: %s", r.Text)
+		}
+	}
+	found := false
+	for _, r := range f.outboxRecords(t) {
+		if strings.Contains(r.Text, "等待你确认") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("等待用户卡片应说明不计超时")
+	}
+}
+
+func TestWatchRestartGrace(t *testing.T) {
+	f := newWatchFixture(t)
+	f.ageStream(700)           // would be stuck if judged
+	f.w.startedAt = f.now - 60 // watcher restarted 1m ago, progress predates it
+	f.tick()
+	st := f.reload(t)
+	if st.StuckLevel != 0 || !st.Slow {
+		t.Fatalf("重启宽限内不应升级判定: level=%d slow=%v", st.StuckLevel, st.Slow)
+	}
+	for _, r := range f.outboxRecords(t) {
+		if strings.Contains(r.Text, "已判定卡死") {
+			t.Fatal("宽限内不应告警")
+		}
+	}
+	// Grace over and still silent: judge normally.
+	f.now = f.w.startedAt + restartGraceSeconds + 60
+	f.tick()
+	if st := f.reload(t); st.StuckLevel != 2 {
+		t.Fatalf("宽限结束后应判卡死: level=%d", st.StuckLevel)
+	}
+}
+
+func TestWatchStuckWordingHeartbeatHonesty(t *testing.T) {
+	// No independent heartbeat (heartbeat==progress): stuck text must
+	// not claim a heartbeat stopped.
+	f := newWatchFixture(t)
+	f.ageStream(700)
+	f.tick()
+	for _, r := range f.outboxRecords(t) {
+		if strings.Contains(r.Text, "心跳已停止") {
+			t.Fatalf("无独立心跳不应声称心跳已停止: %s", r.Text)
+		}
+	}
+	// Independent heartbeat that then stopped: the claim is earned.
+	f2 := newWatchFixture(t)
+	f2.ageStream(900)
+	if _, err := f2.streams.MarkHeartbeat(f2.stream.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	f2.ageStream(400) // heartbeat 400s old, progress 1300s old
+	f2.tick()
+	if st := f2.reload(t); st.StuckLevel != 2 {
+		t.Fatalf("前置条件失败: level=%d", st.StuckLevel)
+	}
+	found := false
+	for _, r := range f2.outboxRecords(t) {
+		if strings.Contains(r.Text, "独立心跳已停止") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("独立心跳停止时应如实说明")
 	}
 }
 
