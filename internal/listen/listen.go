@@ -466,6 +466,7 @@ func (r *Runner) processMessage(ctx context.Context, rec *inbox.Record) bool {
 	case "interactive":
 		r.handleCard(ctx, rec)
 	case "post":
+		r.downloadPostImages(ctx, rec)
 		if rec.Text == "" {
 			rec.Text = "[富文本消息]"
 		}
@@ -564,6 +565,24 @@ func (r *Runner) saveAttachment(ctx context.Context, rec *inbox.Record) {
 		}
 	}
 	r.logf("附件已下载: %s (%d 字节)", dest, len(data))
+}
+
+// downloadPostImages 下载 post 富文本内嵌图片到 attachments（与独立图片消息
+// 同一记录形态）；文本保留 [图片] 占位，成功后附本地路径，失败如实标注原因。
+func (r *Runner) downloadPostImages(ctx context.Context, rec *inbox.Record) {
+	for _, key := range rec.ImageKeys {
+		data, name, err := r.client.DownloadImage(ctx, key, rec.MessageID)
+		if err != nil {
+			rec.Text += fmt.Sprintf("\n[富文本图片下载失败：%s]", feishu.Sanitize(err.Error()))
+			r.logf("富文本图片下载失败 %s: %s", rec.MessageID, feishu.Sanitize(err.Error()))
+			continue
+		}
+		dest := r.storeAttachment(rec, "image", name, data)
+		if n := len(rec.Attachments); n > 0 {
+			rec.Text += fmt.Sprintf("\n[图片已下载：%s]", rec.Attachments[n-1].Path)
+		}
+		r.logf("富文本图片已下载: %s (%d 字节)", dest, len(data))
+	}
 }
 
 func (r *Runner) handleCard(ctx context.Context, rec *inbox.Record) {

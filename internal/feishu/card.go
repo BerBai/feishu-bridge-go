@@ -153,7 +153,7 @@ func ExtractContent(msgType, rawContent string) Extracted {
 	case "text":
 		out.Text = asString(m["text"])
 	case "post":
-		out.Text = PostToText(m)
+		out.Text, out.ImageKeys = PostToTextAndImages(m)
 	case "image":
 		out.ImageKey = asString(m["image_key"])
 	case "file", "audio", "media", "video":
@@ -203,8 +203,15 @@ func asSlice(v any) []any {
 }
 
 func PostToText(post map[string]any) string {
+	text, _ := PostToTextAndImages(post)
+	return text
+}
+
+// PostToTextAndImages 把 post 富文本转纯文本，并收集内嵌图片的 image_key
+// （文本中仍以 [图片] 占位，调用方据 keys 下载附件）。
+func PostToTextAndImages(post map[string]any) (string, []string) {
 	if post == nil {
-		return ""
+		return "", nil
 	}
 	if inner := asMap(post["post"]); inner != nil {
 		post = inner
@@ -235,8 +242,9 @@ func PostToText(post map[string]any) string {
 		}
 	}
 	if block == nil {
-		return ""
+		return "", nil
 	}
+	var imageKeys []string
 	var lines []string
 	for _, paraAny := range asSlice(block["content"]) {
 		var segs strings.Builder
@@ -262,6 +270,9 @@ func PostToText(post map[string]any) string {
 				segs.WriteString("@" + id)
 			case "img":
 				segs.WriteString("[图片]")
+				if k := asString(el["image_key"]); k != "" {
+					imageKeys = append(imageKeys, k)
+				}
 			}
 		}
 		lines = append(lines, segs.String())
@@ -269,9 +280,9 @@ func PostToText(post map[string]any) string {
 	body := strings.TrimSpace(strings.Join(lines, "\n"))
 	title := strings.TrimSpace(asString(block["title"]))
 	if title != "" {
-		return strings.TrimSpace(title + "\n" + body)
+		return strings.TrimSpace(title + "\n" + body), imageKeys
 	}
-	return body
+	return body, imageKeys
 }
 
 func cardTextObj(v any) string {

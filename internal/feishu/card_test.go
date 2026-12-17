@@ -470,15 +470,17 @@ func TestExtractContentByMsgType(t *testing.T) {
 	}
 }
 
-// KNOWN LIMITATION (pinned): post messages render [图片] placeholders but
-// their image keys are not collected into Extracted.ImageKeys, unlike
-// interactive cards.
-func TestExtractPostImageKeysNotCollected_KnownLimitation(t *testing.T) {
-	got := ExtractContent("post", `{"zh_cn":{"content":[[{"tag":"img","image_key":"img_p1"}]]}}`)
-	if got.Text != "[图片]" {
+// post 内嵌图片：文本保留 [图片] 占位，image_key 收集进 ImageKeys 供下载。
+func TestExtractPostImageKeysCollected(t *testing.T) {
+	got := ExtractContent("post", `{"zh_cn":{"title":"标题","content":[[{"tag":"text","text":"看图 "},{"tag":"img","image_key":"img_p1"}],[{"tag":"img","image_key":"img_p2"},{"tag":"img"}]]}}`)
+	if got.Text != "标题\n看图 [图片]\n[图片][图片]" {
 		t.Errorf("text = %q", got.Text)
 	}
-	if len(got.ImageKeys) != 0 {
-		t.Errorf("ImageKeys = %v; limitation appears fixed, update this test", got.ImageKeys)
+	if !reflect.DeepEqual(got.ImageKeys, []string{"img_p1", "img_p2"}) {
+		t.Errorf("ImageKeys = %v", got.ImageKeys)
+	}
+	// PostToText 兼容包装仍只回文本。
+	if txt := PostToText(map[string]any{"zh_cn": map[string]any{"content": []any{[]any{map[string]any{"tag": "img", "image_key": "k"}}}}}); txt != "[图片]" {
+		t.Errorf("PostToText = %q", txt)
 	}
 }
