@@ -199,18 +199,62 @@ func patchLine(line string, updates map[string]any) (string, bool) {
 	return string(bytes.TrimSuffix(buf.Bytes(), []byte("\n"))), true
 }
 
+// BadPath 是坏行隔离文件路径（与 inbox 同目录，inbox.bad.jsonl）。
+func (s *Store) BadPath() string {
+	ext := filepath.Ext(s.Path)
+	return strings.TrimSuffix(s.Path, ext) + ".bad" + ext
+}
+
+// BadLineCount 统计当前 inbox 中无法解析的行数 + 已隔离坏行数（doctor 暴露）。
+func (s *Store) BadLineCount() int {
+	n := 0
+	if lines, err := s.store.ReadLines(); err == nil {
+		for _, line := range lines {
+			if _, ok := parseLine(line); !ok {
+				n++
+			}
+		}
+	}
+	if lines, err := jsonl.New(s.BadPath()).ReadLines(); err == nil {
+		n += len(lines)
+	}
+	return n
+}
+
+// isolateBadLines 把坏行原样追加到 .bad 隔离文件（保留证据、不进归档）。
+func (s *Store) isolateBadLines(bad []string) error {
+	if len(bad) == 0 {
+		return nil
+	}
+	f, err := os.OpenFile(s.BadPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	for _, line := range bad {
+		if _, err := f.WriteString(line + "\n"); err != nil {
+			return err
+		}
+	}
+	return f.Sync()
+}
+
 func (s *Store) rotateIfNeeded(lines []string) ([]string, bool, error) {
 	var first, last float64
+	var good, bad []string
 	for _, line := range lines {
 		r, ok := parseLine(line)
 		if !ok {
-			return lines, false, nil
+			// 坏行不再阻止轮转：轮转时隔离到 .bad 文件并计数。
+			bad = append(bad, line)
+			continue
 		}
 		if r.Status == "new" {
 			// Do not rotate away unprocessed messages; the hook only reads the
 			// current inbox file.
 			return lines, false, nil
 		}
+		good = append(good, line)
 		if first == 0 {
 			first = r.ReceivedAt
 		}
@@ -237,11 +281,14 @@ func (s *Store) rotateIfNeeded(lines []string) ([]string, bool, error) {
 		archive = fmt.Sprintf("%s-%s-%d%s", base, tag, n, ext)
 	}
 	var buf bytes.Buffer
-	for _, line := range lines {
+	for _, line := range good {
 		buf.WriteString(line)
 		buf.WriteByte('\n')
 	}
 	if err := os.WriteFile(archive, buf.Bytes(), 0o644); err != nil {
+		return lines, false, err
+	}
+	if err := s.isolateBadLines(bad); err != nil {
 		return lines, false, err
 	}
 	return []string{}, true, nil

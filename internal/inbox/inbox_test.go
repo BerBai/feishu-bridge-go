@@ -362,10 +362,8 @@ func TestRotationSameMonthNoArchive(t *testing.T) {
 	}
 }
 
-// KNOWN BUG (pinned): rotateIfNeeded bails out when ANY line fails to
-// parse, so a single malformed historical line permanently disables
-// monthly rotation.
-func TestRotationBlockedByBadLine_KnownBug(t *testing.T) {
+// 坏行容错：坏行隔离到 inbox.bad.jsonl 并计数，好行照常月轮转。
+func TestRotationToleratesBadLine(t *testing.T) {
 	s, path := newStore(t)
 	old := time.Now().AddDate(0, -2, 0)
 	oldTS := float64(old.Unix())
@@ -373,15 +371,61 @@ func TestRotationBlockedByBadLine_KnownBug(t *testing.T) {
 		`{"message_id":"om_old1","chat_id":"oc_a","chat_type":"group","open_id":"ou_owner_fake","msg_type":"text","text":"old1","received_at":` + ftoa(oldTS) + `,"status":"done"}`,
 		`{"broken line`,
 	})
+	if got := s.BadLineCount(); got != 1 {
+		t.Errorf("BadLineCount before = %d, want 1", got)
+	}
 	if _, err := s.Append(baseRec("om_new_month")); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(filepath.Dir(path), "inbox-"+old.Format("200601")+".jsonl")
+	raw, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatalf("archive missing: %v", err)
+	}
+	if strings.Contains(string(raw), "broken") {
+		t.Errorf("bad line leaked into archive:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "om_old1") {
+		t.Errorf("good line missing from archive:\n%s", raw)
+	}
+	badRaw, err := os.ReadFile(s.BadPath())
+	if err != nil {
+		t.Fatalf("bad file missing: %v", err)
+	}
+	if strings.TrimSpace(string(badRaw)) != `{"broken line` {
+		t.Errorf("bad file = %q", badRaw)
+	}
+	if _, ok := s.Get("om_old1"); ok {
+		t.Error("rotated record should leave the live inbox")
+	}
+	if _, ok := s.Get("om_new_month"); !ok {
+		t.Error("new record missing after rotation")
+	}
+	if got := s.BadLineCount(); got != 1 {
+		t.Errorf("BadLineCount after = %d, want 1 (isolated)", got)
+	}
+	// 坏行隔离文件不得被当作归档读入 KnownChats 等聚合。
+	if s.KnownChats()["oc_a"] {
+		// oc_a 来自归档好行，允许为 true；此处仅确认不 panic。
+	}
+}
+
+// 全坏行时不轮转、不丢数据。
+func TestRotationAllBadLinesNoRotate(t *testing.T) {
+	s, path := newStore(t)
+	writeRaw(t, path, []string{`{"broken 1`, `not json at all`})
+	if _, err := s.Append(baseRec("om_x")); err != nil {
 		t.Fatal(err)
 	}
 	archives, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "inbox-*.jsonl"))
 	if len(archives) != 0 {
-		t.Errorf("archive created despite bad line; bug appears fixed, update this test: %v", archives)
+		t.Errorf("unexpected archives: %v", archives)
 	}
-	if _, ok := s.Get("om_old1"); !ok {
-		t.Error("old record should remain (rotation blocked)")
+	if got := s.BadLineCount(); got != 2 {
+		t.Errorf("BadLineCount = %d, want 2", got)
+	}
+	if _, ok := s.Get("om_x"); !ok {
+		t.Error("new record missing")
 	}
 }
 
