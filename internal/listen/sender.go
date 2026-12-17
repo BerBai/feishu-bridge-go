@@ -135,12 +135,32 @@ func (s *Sender) Pass(ctx context.Context) (int, int, error) {
 	}
 }
 
+func isFeishuMessageID(id string) bool {
+	return strings.HasPrefix(id, "om_")
+}
+
 func (s *Sender) replyTarget(entry *outbox.Record) string {
-	if entry.ReplyTo != "" {
-		return entry.ReplyTo
+	target := entry.ReplyTo
+	if target == "" && (entry.Kind == "reply" || entry.Kind == "stream_open") {
+		target = entry.InboxMessageID
 	}
-	if entry.Kind == "reply" || entry.Kind == "stream_open" {
-		return entry.InboxMessageID
+	if isFeishuMessageID(target) {
+		return target
+	}
+	// Synthetic inbox ids (card:<hash> for button clicks, reaction:... for
+	// emoji commands) are not real Feishu messages; quoting them fails with
+	// 99992354 and only downgrades after a wasted API call. Quote the real
+	// message behind the synthetic record instead: the clicked card for
+	// card_action, the reacted-to message for reactions.
+	if s.inbox != nil && entry.InboxMessageID != "" {
+		if rec, ok := s.inbox.Get(entry.InboxMessageID); ok && rec != nil {
+			if rec.CardAction != nil && isFeishuMessageID(rec.CardAction.OpenMessageID) {
+				return rec.CardAction.OpenMessageID
+			}
+			if rec.Reaction != nil && isFeishuMessageID(rec.Reaction.TargetMessageID) {
+				return rec.Reaction.TargetMessageID
+			}
+		}
 	}
 	return ""
 }
