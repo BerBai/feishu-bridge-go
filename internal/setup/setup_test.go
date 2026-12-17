@@ -16,7 +16,7 @@ func TestBuildAddons(t *testing.T) {
 	if addons.Preset == nil || *addons.Preset {
 		t.Fatalf("Preset = %v, want false pointer", addons.Preset)
 	}
-	wantScopes := []string{"im:message", "im:message:send_as_bot", "im:message.p2p_msg:readonly", "im:message.group_at_msg:readonly", "im:resource", "im:message.reactions:read", "im:message:update"}
+	wantScopes := []string{"im:message", "im:message:send_as_bot", "im:message.p2p_msg:readonly", "im:message.group_at_msg:readonly", "im:resource", "im:message.reactions:read", "im:message:update", "docx:document:readonly", "wiki:wiki:readonly", "sheets:spreadsheet:readonly"}
 	if strings.Join(addons.Scopes.Tenant, ",") != strings.Join(wantScopes, ",") {
 		t.Fatalf("scopes = %v", addons.Scopes.Tenant)
 	}

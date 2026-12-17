@@ -52,6 +52,16 @@ Do not switch while the Python listener and Go listener would run against the sa
 8. Verify private chat, group mention, peer bot, non-designated group message, card button, reaction command, streaming card, and disconnect recovery.
 9. Verify stuck detection on the test app: open a stream, stop reporting, expect warn card at 5m, stuck card + one private alert at 10m, recovery after a fresh `progress`, and the abandon button waking the worker.
 
+## Doc reading (doc-read)
+
+`bridge doc-read --url <feishu-link>` or `--token <token> --type docx|wiki|sheet [--out file]` prints Markdown.
+
+- docx: document title + all blocks converted (headings, lists, code fences, tables, image/file placeholders `feishu-image:<token>`).
+- wiki: resolves the node via wiki v2 get_node, then reads as docx or sheet; bitable/mindnote/slides nodes report unsupported.
+- sheet: every worksheet becomes a Markdown table (first row as header; caps 1000 rows x 100 cols per sheet).
+
+Required tenant scopes: `docx:document:readonly`, `wiki:wiki:readonly`, `sheets:spreadsheet:readonly` (included in `setup` addons). To enable on an existing app: run `bridge setup --update` and confirm the QR page (publishes a new version), or enable the scopes in the Feishu open platform and publish a new version (sensitive scopes may need tenant-admin approval). The target document must also be visible to the app (sharing settings / wiki membership). Permission failures exit non-zero with the Feishu error code (e.g. 99991672) plus these steps.
+
 ## Stuck detection
 
 `listen` scans open streams every `stream.watch_interval_seconds` (default 15s). Verdicts use progress/heartbeat ages only — card PATCH failures never count as stuck. Defaults: warn at 300s without progress (heartbeat stale >120s), stuck at 600s (heartbeat >300s); a fresh heartbeat or an active `quiet-until` downgrades to "slow" (card note, no alert). Entering stuck sends one private alert (repeat at most every 10m, suppressed after a retry/abandon click); recovery sends one notice. Alerts go to `stream.stuck_alert_chat`, or the first allowlisted user's latest private chat. `doctor` prints thresholds plus open/stuck stream counts and the longest no-progress age.
