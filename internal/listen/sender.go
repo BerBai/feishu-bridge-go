@@ -118,6 +118,14 @@ func (s *Sender) Pass(ctx context.Context) (int, int, error) {
 				// 否则 listen 重启回收的条目会让 inbox 永久停在 new。
 				if entry.Kind == "reply" || entry.Kind == "stream_close" {
 					CloseInboxDone(ctx, s.client, s.inbox, entry.InboxMessageID, mid, entry.Text)
+					// A finished reply also ends stuck judging for any stream
+					// bound to the same inbox record (stream_close already
+					// closed its own stream; this covers plain replies).
+					if s.streams != nil {
+						if n := s.streams.CloseByInbox(entry.InboxMessageID); n > 0 {
+							s.logf("收件 %s 已回复，关闭 %d 条关联流的卡死判定", entry.InboxMessageID, n)
+						}
+					}
 				}
 			} else {
 				sentFail++

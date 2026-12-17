@@ -89,8 +89,10 @@ func TestMarkProgressAndHeartbeat(t *testing.T) {
 	if up.QuietUntil != now+900 {
 		t.Fatalf("quiet-until 未设置: %v", up.QuietUntil)
 	}
-	if up.RecoveredAt != now || up.RecoveredGapSeconds != 700 {
-		t.Fatalf("恢复间隔未记录: recovered_at=%v gap=%v", up.RecoveredAt, up.RecoveredGapSeconds)
+	// Long gap without ever entering warn/stuck records no recovery: a
+	// pending RecoveredAt here would later be consumed as a false recovery.
+	if up.RecoveredAt != 0 {
+		t.Fatalf("未进预警的长间隔不应记录恢复: recovered_at=%v", up.RecoveredAt)
 	}
 	// Heartbeat refreshes liveness only, never progress.
 	hb, err := s.markHeartbeatAt(st.ID, 0, now+120)
@@ -100,12 +102,23 @@ func TestMarkProgressAndHeartbeat(t *testing.T) {
 	if hb.LastHeartbeatAt != now+120 || hb.LastProgressAt != now {
 		t.Fatalf("heartbeat 不应刷新进展时间: %+v", hb)
 	}
-	// Short gap progress does not record recovery.
-	up2, err := s.markProgressAt(st.ID, ProgressUpdate{Round: 4}, 300*time.Second, now+180)
+	// After entering warn, a long-gap progress does record the recovery.
+	if err := s.setWatchStateAt(st.ID, 1, false, now+200); err != nil {
+		t.Fatal(err)
+	}
+	upR, err := s.markProgressAt(st.ID, ProgressUpdate{Round: 4}, 300*time.Second, now+700)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if up2.RecoveredAt != now {
+	if upR.RecoveredAt != now+700 || upR.RecoveredGapSeconds != 700 {
+		t.Fatalf("预警后恢复间隔未记录: recovered_at=%v gap=%v", upR.RecoveredAt, upR.RecoveredGapSeconds)
+	}
+	// Short gap progress does not record recovery.
+	up2, err := s.markProgressAt(st.ID, ProgressUpdate{Round: 4}, 300*time.Second, now+880)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up2.RecoveredAt != now+700 {
 		t.Fatalf("短间隔不应刷新 RecoveredAt: %v", up2.RecoveredAt)
 	}
 	if up2.Round != 4 || up2.Phase != "tool" {
@@ -181,6 +194,32 @@ func TestListOpenAndPersistence(t *testing.T) {
 	got, ok := s2.Get("om_stream2")
 	if !ok || got.LastProgressAt == 0 {
 		t.Fatalf("重载后字段丢失: %+v", got)
+	}
+}
+
+func TestCloseByInbox(t *testing.T) {
+	s := openTestStore(t)
+	a := createTestStream(t, s) // inbox om_inbox
+	if _, err := s.Create("oc_test", "om_inbox", "om_stream_same_inbox", "同收件二号", json.RawMessage(`{}`), "h"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create("oc_test", "om_other", "om_stream_other", "其他收件", json.RawMessage(`{}`), "h"); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.CloseByInbox("om_inbox"); n != 2 {
+		t.Fatalf("应关闭 2 条同收件流: %d", n)
+	}
+	if got, _ := s.Get(a.ID); !got.Closed {
+		t.Fatal("同收件流应已关闭")
+	}
+	if got, _ := s.Get("om_stream_other"); got.Closed {
+		t.Fatal("其他收件的流不应被关闭")
+	}
+	if n := s.CloseByInbox("om_inbox"); n != 0 {
+		t.Fatalf("重复关闭应为 0: %d", n)
+	}
+	if n := s.CloseByInbox(""); n != 0 {
+		t.Fatalf("空收件应为 0: %d", n)
 	}
 }
 

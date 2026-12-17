@@ -249,6 +249,101 @@ func TestWatchRecoveryNotifiesOnce(t *testing.T) {
 	}
 }
 
+func TestWatchStaleRecoveryDoesNotFlap(t *testing.T) {
+	f := newWatchFixture(t)
+	f.ageStream(360)
+	f.tick() // warn, StuckSince stamped
+	if st := f.reload(t); st.StuckLevel != 1 {
+		t.Fatalf("前置条件失败: level=%d", st.StuckLevel)
+	}
+	// Progress arrives (recovery recorded), but the watcher does not tick
+	// until that progress is itself stale again.
+	f.ageStream(10)
+	if _, err := f.streams.MarkProgress(f.stream.ID, streamstate.ProgressUpdate{Round: 2, Detail: "短暂推进"}, 300_000_000_000); err != nil {
+		t.Fatal(err)
+	}
+	f.ageStream(400)
+	before := len(f.outboxRecords(t))
+	f.tick()
+	st := f.reload(t)
+	if st.StuckLevel != 1 {
+		t.Fatalf("过期恢复不应把预警打回正常: level=%d", st.StuckLevel)
+	}
+	if st.RecoveryNotifiedAt != st.RecoveredAt {
+		t.Fatalf("过期恢复应被静默消费: notified=%v recovered=%v", st.RecoveryNotifiedAt, st.RecoveredAt)
+	}
+	for _, r := range f.outboxRecords(t)[before:] {
+		if strings.Contains(r.Text, "任务已恢复") || strings.Contains(r.Text, "已恢复") {
+			t.Fatalf("过期恢复不应发恢复通知/卡片: %s", r.Text)
+		}
+	}
+	// Next tick: still warn, no flap.
+	f.ageStream(15)
+	f.tick()
+	if st := f.reload(t); st.StuckLevel != 1 {
+		t.Fatalf("不应抖动: level=%d", st.StuckLevel)
+	}
+}
+
+func TestWatchSlowProgressThenWarnNoFalseRecovery(t *testing.T) {
+	f := newWatchFixture(t)
+	f.ageStream(360)
+	if _, err := f.streams.MarkHeartbeat(f.stream.ID, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.tick() // Slow: heartbeat fresh, never warned
+	if st := f.reload(t); st.StuckLevel != 0 || !st.Slow {
+		t.Fatalf("前置条件失败: level=%d slow=%v", st.StuckLevel, st.Slow)
+	}
+	// Long-gap progress while Slow must not leave a pending recovery.
+	if _, err := f.streams.MarkProgress(f.stream.ID, streamstate.ProgressUpdate{Round: 2}, 300_000_000_000); err != nil {
+		t.Fatal(err)
+	}
+	if st := f.reload(t); st.RecoveredAt != 0 {
+		t.Fatalf("Slow 状态的进展不应记录恢复: %v", st.RecoveredAt)
+	}
+	// Now go silent: warn entry must not be followed by a false recovery.
+	f.ageStream(360)
+	f.tick()
+	f.ageStream(15)
+	f.tick()
+	if st := f.reload(t); st.StuckLevel != 1 {
+		t.Fatalf("应停在预警: level=%d", st.StuckLevel)
+	}
+	for _, r := range f.outboxRecords(t) {
+		if strings.Contains(r.Text, "任务已恢复") {
+			t.Fatal("不应出现假恢复通知")
+		}
+	}
+}
+
+func TestWatchInboxDoneStopsJudging(t *testing.T) {
+	f := newWatchFixture(t)
+	if _, err := f.inbox.Append(&inbox.Record{MessageID: "om_inbox1", ChatID: "oc_group", Text: "任务"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.inbox.MarkDone("om_inbox1", "已发送 om_reply：完成"); err != nil {
+		t.Fatal(err)
+	}
+	f.ageStream(700) // would be stuck if still judged
+	f.tick()
+	st := f.reload(t)
+	if !st.Closed {
+		t.Fatal("收件已 done 时流应被关闭")
+	}
+	if recs := f.outboxRecords(t); len(recs) != 0 {
+		t.Fatalf("已回复的任务不应再渲染/告警: %+v", recs)
+	}
+	f.ageStream(700)
+	f.tick()
+	if recs := f.outboxRecords(t); len(recs) != 0 {
+		t.Fatalf("关闭后不应继续判定: %+v", recs)
+	}
+	if open := f.streams.ListOpen(); len(open) != 0 {
+		t.Fatalf("不应有未关闭的流: %d", len(open))
+	}
+}
+
 func TestWatchRetryActionSuppressesRepeatAlert(t *testing.T) {
 	f := newWatchFixture(t)
 	f.ageStream(700)

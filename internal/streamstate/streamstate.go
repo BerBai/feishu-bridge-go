@@ -183,6 +183,28 @@ func (s *Store) Close(id string) error {
 	})
 }
 
+// CloseByInbox closes every open stream bound to the given inbox record and
+// returns how many were closed. A worker that finishes with a normal reply
+// (instead of stream-close) marks the inbox done; the stream must stop being
+// judged for stuckness at the same moment, not linger as an orphan.
+func (s *Store) CloseByInbox(inboxMessageID string) int {
+	if inboxMessageID == "" {
+		return 0
+	}
+	n := 0
+	_ = s.withLock(true, func() error {
+		for _, st := range s.d.Streams {
+			if !st.Closed && st.InboxMessageID == inboxMessageID {
+				st.Closed = true
+				st.LastUpdateAt = s.now()
+				n++
+			}
+		}
+		return nil
+	})
+	return n
+}
+
 // ProgressUpdate carries one worker progress report.
 type ProgressUpdate struct {
 	Round        int
@@ -213,7 +235,13 @@ func (s *Store) markProgressAt(id string, up ProgressUpdate, warnAfter time.Dura
 		if prevProgress == 0 {
 			prevProgress = st.CreatedAt
 		}
-		if gap := now - prevProgress; warnAfter > 0 && gap > warnAfter.Seconds() {
+		// Only record a recovery when the stream actually entered warn/stuck.
+		// Progress arriving after a long-but-unwarned gap (Slow, quiet, or the
+		// watcher had not ticked yet) must not leave a pending RecoveredAt:
+		// the watcher would consume that stale timestamp as a fresh recovery
+		// on a later warn entry, flapping warn -> recovered -> warn with no
+		// new progress (2026-12-17 incident).
+		if gap := now - prevProgress; warnAfter > 0 && gap > warnAfter.Seconds() && (st.StuckLevel >= 1 || st.StuckSince > 0) {
 			st.RecoveredAt = now
 			st.RecoveredGapSeconds = gap
 		}

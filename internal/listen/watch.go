@@ -67,16 +67,37 @@ func (w *streamWatcher) check(st *streamstate.Stream, now float64) {
 	th := w.thresholds()
 	ev := streamstate.Evaluate(st, th, now)
 
+	// The inbox record is the source of truth for completion: once it is
+	// done (worker replied, possibly via a normal reply instead of
+	// stream-close), the task is finished and stuck judging must stop.
+	if st.InboxMessageID != "" && w.inbox != nil {
+		if rec, ok := w.inbox.Get(st.InboxMessageID); ok && rec.Status == "done" {
+			_ = w.streams.Close(st.ID)
+			w.logf("流 %s 对应收件 %s 已收尾，停止卡死判定并关闭流", st.ID, st.InboxMessageID)
+			return
+		}
+	}
+
 	// Recovery: progress arrived after a warn/stuck period. Render the
 	// recovery state and notify once, then resume normal watching.
 	if st.RecoveredAt > 0 && st.RecoveredAt > st.RecoveryNotifiedAt && (st.StuckLevel >= 1 || st.StuckSince > 0) {
-		card, fallback := RenderStreamCard(st, streamstate.Eval{ProgressAge: ev.ProgressAge, HeartbeatAge: ev.HeartbeatAge}, now, st.RecoveredGapSeconds)
-		w.enqueueRender(st, card, fallback)
-		w.sendAlert(fmt.Sprintf("✅ 任务已恢复：%s 中断约 %d 分钟后收到新进展（第 %d 轮）。", streamLabel(st), gapMinutes(st.RecoveredGapSeconds), maxInt(st.Round, 1)))
-		_ = w.streams.MarkRecoveryNotified(st.ID)
-		_ = w.streams.SetWatchState(st.ID, 0, false)
-		w.logf("流 %s 已恢复（中断约 %d 分钟）", st.ID, gapMinutes(st.RecoveredGapSeconds))
-		return
+		// Stale-recovery guard: a RecoveredAt recorded before this stuck
+		// episode (or with progress already old again) is not a fresh
+		// recovery. Consume it silently and fall through to normal
+		// evaluation instead of flapping warn -> recovered -> warn.
+		fresh := ev.ProgressAge <= th.WarnAfter && (st.StuckSince == 0 || st.RecoveredAt >= st.StuckSince)
+		if !fresh {
+			_ = w.streams.MarkRecoveryNotified(st.ID)
+			w.logf("流 %s 丢弃过期恢复记录（recovered_at 早于本轮卡死起点或进展已再次过期）", st.ID)
+		} else {
+			card, fallback := RenderStreamCard(st, streamstate.Eval{ProgressAge: ev.ProgressAge, HeartbeatAge: ev.HeartbeatAge}, now, st.RecoveredGapSeconds)
+			w.enqueueRender(st, card, fallback)
+			w.sendAlert(fmt.Sprintf("✅ 任务已恢复：%s 中断约 %d 分钟后收到新进展（第 %d 轮）。", streamLabel(st), gapMinutes(st.RecoveredGapSeconds), maxInt(st.Round, 1)))
+			_ = w.streams.MarkRecoveryNotified(st.ID)
+			_ = w.streams.SetWatchState(st.ID, 0, false)
+			w.logf("流 %s 已恢复（中断约 %d 分钟）", st.ID, gapMinutes(st.RecoveredGapSeconds))
+			return
+		}
 	}
 
 	changed := ev.Level != st.StuckLevel || ev.Slow != st.Slow
