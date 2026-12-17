@@ -30,9 +30,19 @@ fresh=0
 
 kill_listen() {
   # 只杀 health.json 记录的 pid，且确认其 cmdline 是 bridge listen，避免误杀。
+  # 先 SIGTERM 给 5 秒优雅退出；仍活着说明卡在退出路径上，升级 SIGKILL，
+  # 否则每轮看门狗重复发 SIGTERM 也救不回来。
   if [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null; then
     if tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q "listen"; then
       kill "$pid" 2>/dev/null || true
+      for _ in 1 2 3 4 5; do
+        kill -0 "$pid" 2>/dev/null || return 0
+        sleep 1
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        echo "$(date '+%F %T') watchdog: listen(pid=$pid) SIGTERM 后 5s 未退出，升级 SIGKILL" >>"$LOG"
+        kill -9 "$pid" 2>/dev/null || true
+      fi
       return 0
     fi
   fi

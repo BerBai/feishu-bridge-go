@@ -29,18 +29,18 @@ import (
 )
 
 type Health struct {
-	PID              int      `json:"pid"`
-	WSState          string   `json:"ws_state"`
-	LastFrameAt      float64  `json:"last_frame_at"`
-	LastEventAt      float64  `json:"last_event_at"`
-	Reconnects       int      `json:"reconnects"`
-	UpdatedAt        float64  `json:"updated_at"`
+	PID         int     `json:"pid"`
+	WSState     string  `json:"ws_state"`
+	LastFrameAt float64 `json:"last_frame_at"`
+	LastEventAt float64 `json:"last_event_at"`
+	Reconnects  int     `json:"reconnects"`
+	UpdatedAt   float64 `json:"updated_at"`
 	// NotConnectedSince 是 WS 离开 connected 状态的起始时刻（unix 秒），connected 时为 0。
 	// 看门狗据此判断「进程活着但连接已死」，不能只看 UpdatedAt 新鲜度——
 	// healthLoop 每 10 秒无条件刷新 UpdatedAt，连接死了它也新鲜（2026-12-17 71 分钟断线根因）。
-	NotConnectedSince float64 `json:"not_connected_since,omitempty"`
-	ExitReason       string   `json:"exit_reason,omitempty"`
-	BackfillDegraded []string `json:"backfill_degraded,omitempty"`
+	NotConnectedSince float64  `json:"not_connected_since,omitempty"`
+	ExitReason        string   `json:"exit_reason,omitempty"`
+	BackfillDegraded  []string `json:"backfill_degraded,omitempty"`
 }
 
 type batchWindow struct {
@@ -65,20 +65,20 @@ type Runner struct {
 	streams *streamstate.Store
 	Logf    func(format string, args ...any)
 
-	mu sync.Mutex
+	mu     sync.Mutex
 	health Health
 	// notConnectedSince 记录 WS 最近一次离开 connected 的时刻，只在状态迁移时设置，
 	// 重复的 reconnecting/disconnected 回调不得重置它——SDK 重连重试会反复触发
 	// OnReconnecting，重置计时会让自退永远等不到阈值（2026-12-17 71 分钟断线根因之一）。
 	notConnectedSince time.Time
 	consecutiveErrs   int
-	backfilling      atomic.Bool
-	knownChats       map[string]string
-	batches          map[string]*batchWindow
-	batchSeq         uint64
-	parentCache      map[string]parentResult
-	targetSelfCache  map[string]bool
-	msgLocks         sync.Map
+	backfilling       atomic.Bool
+	knownChats        map[string]string
+	batches           map[string]*batchWindow
+	batchSeq          uint64
+	parentCache       map[string]parentResult
+	targetSelfCache   map[string]bool
+	msgLocks          sync.Map
 }
 
 func NewRunner(cfg *config.Config, client *feishu.Client, inboxStore *inbox.Store, outboxStore *outbox.Store, dedupIndex *dedup.Index, streams *streamstate.Store) (*Runner, error) {
@@ -235,7 +235,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			ws.Close()
-			<-startErr
+			r.waitStartErr(startErr, "ctx_done")
 			return nil
 		case err := <-startErr:
 			if ctx.Err() != nil {
@@ -251,10 +251,28 @@ func (r *Runner) Run(ctx context.Context) error {
 				r.setExitReason(reason)
 				r.logf("listen 自退: %s", reason)
 				ws.Close()
-				<-startErr
+				r.waitStartErr(startErr, "self_exit")
 				return fmt.Errorf("listen 自退: %s", reason)
 			}
 		}
+	}
+}
+
+// waitStartErr 等 SDK Start 返回，但最多等 15 秒：连接已死时 SDK 的收尾
+// 可能迟迟不返回，无界等待会让自退卡死、只能等看门狗下一轮再杀。
+// 超时也直接返回让进程退出，run_listen 会在 10 秒后重拉。
+func (r *Runner) waitStartErr(startErr <-chan error, why string) {
+	if !waitStartErrTimeout(startErr, 15*time.Second) {
+		r.logf("等待 WS Start 返回超时（%s），直接退出待重拉", why)
+	}
+}
+
+func waitStartErrTimeout(startErr <-chan error, timeout time.Duration) bool {
+	select {
+	case <-startErr:
+		return true
+	case <-time.After(timeout):
+		return false
 	}
 }
 

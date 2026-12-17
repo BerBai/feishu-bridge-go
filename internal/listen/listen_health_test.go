@@ -27,6 +27,24 @@ func TestNotConnectedTimerNotResetByRepeatedCallbacks(t *testing.T) {
 	}
 }
 
+// 自退/停机时等 SDK Start 返回必须有界：连接已死时收尾可能不返回，
+// 无界等待会让进程卡在退出路径上、看门狗的 SIGTERM 也救不回来。
+func TestWaitStartErrTimeout(t *testing.T) {
+	ready := make(chan error, 1)
+	ready <- nil
+	if !waitStartErrTimeout(ready, time.Second) {
+		t.Fatal("Start 已返回时应立即通过")
+	}
+	never := make(chan error)
+	start := time.Now()
+	if waitStartErrTimeout(never, 30*time.Millisecond) {
+		t.Fatal("Start 不返回时应超时")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("超时等待不应明显超过阈值，elapsed=%v", elapsed)
+	}
+}
+
 func TestSelfExitAfterNotConnected120s(t *testing.T) {
 	r := &Runner{notConnectedSince: time.Now().Add(-121 * time.Second)}
 	if got := r.selfExitReason(); got != "not_connected_over_120s" {
