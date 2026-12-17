@@ -29,7 +29,7 @@ func TestParseURL(t *testing.T) {
 		{"https://my.feishu.cn/wiki/WikiToken9?from=copy", KindWiki, "WikiToken9", false},
 		{"https://xxx.feishu.cn/sheets/ShtToken1#gid=0", KindSheet, "ShtToken1", false},
 		{"https://my.feishu.cn/docs/OldDoc", "", "", true},
-		{"https://my.feishu.cn/base/BaseTok", "", "", true},
+		{"https://my.feishu.cn/base/BaseTok?table=tbl1", KindBitable, "BaseTok", false},
 		{"https://example.com/foo/bar", "", "", true},
 		{"", "", "", true},
 	}
@@ -51,8 +51,11 @@ func TestParseType(t *testing.T) {
 	if k, _ := ParseType("sheets"); k != KindSheet {
 		t.Error("sheets 应归一为 sheet")
 	}
-	if _, err := ParseType("bitable"); err == nil {
-		t.Error("bitable 应报错")
+	if k, _ := ParseType("bitable"); k != KindBitable {
+		t.Error("bitable 应归一为 bitable")
+	}
+	if k, _ := ParseType("base"); k != KindBitable {
+		t.Error("base 应归一为 bitable")
 	}
 }
 
@@ -65,8 +68,9 @@ func TestResolveWikiNode(t *testing.T) {
 	if err != nil || tg.Kind != KindSheet {
 		t.Errorf("sheet 节点解析错: %+v %v", tg, err)
 	}
-	if _, err := ResolveWikiNode("bitable", "tok3", ""); err == nil {
-		t.Error("bitable 应报错说明不支持")
+	tg, err = ResolveWikiNode("bitable", "tok3", "")
+	if err != nil || tg.Kind != KindBitable || tg.Token != "tok3" {
+		t.Errorf("bitable 节点解析错: %+v %v", tg, err)
 	}
 	if _, err := ResolveWikiNode("docx", "", ""); err == nil {
 		t.Error("空 obj_token 应报错")

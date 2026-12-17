@@ -69,6 +69,7 @@ func BuildAddons(groupMsg bool) *registration.AppAddons {
 		"docx:document:readonly",
 		"wiki:wiki:readonly",
 		"sheets:spreadsheet:readonly",
+		"bitable:app:readonly",
 	}
 	if groupMsg {
 		scopes = append(scopes, "im:message.group_msg")
@@ -86,7 +87,7 @@ func BuildAddons(groupMsg bool) *registration.AppAddons {
 }
 
 func ManualRemediation() string {
-	return "手动补救路径：打开 https://open.feishu.cn/app 选择该应用，逐项核对：权限管理中的 im:message、im:message:send_as_bot、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:resource、im:message.reactions:read、im:message:update、docx:document:readonly、wiki:wiki:readonly、sheets:spreadsheet:readonly（需要群历史补拉时再加 im:message.group_msg）；事件订阅中的 im.message.receive_v1、im.message.reaction.created_v1、im.message.reaction.deleted_v1；回调配置中的 card.action.trigger。改完发布新版本后再运行 bridge setup --update 或 bridge doctor。"
+	return "手动补救路径：打开 https://open.feishu.cn/app 选择该应用，逐项核对：权限管理中的 im:message、im:message:send_as_bot、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:resource、im:message.reactions:read、im:message:update、docx:document:readonly、wiki:wiki:readonly、sheets:spreadsheet:readonly、bitable:app:readonly（需要群历史补拉时再加 im:message.group_msg）；事件订阅中的 im.message.receive_v1、im.message.reaction.created_v1、im.message.reaction.deleted_v1；回调配置中的 card.action.trigger。改完发布新版本后再运行 bridge setup --update 或 bridge doctor。"
 }
 
 func NextSteps(configPath string) string {

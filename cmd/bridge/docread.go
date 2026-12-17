@@ -10,7 +10,7 @@ import (
 	"github.com/BerBai/feishu-bridge-go/internal/feishu"
 )
 
-const docPermissionHint = "开通指引：运行 bridge setup --update 增量申请 docx:document:readonly、wiki:wiki:readonly、sheets:spreadsheet:readonly（扫码确认后自动发布新版本）；或在飞书开放平台「权限管理」开通这三个 scope 后在「版本管理」发布新版本（敏感权限可能需企业管理员审批）。另外，目标文档需对本应用可见（文档分享设置或知识库成员包含应用所在范围）。"
+const docPermissionHint = "开通指引：运行 bridge setup --update 增量申请 docx:document:readonly、wiki:wiki:readonly、sheets:spreadsheet:readonly、bitable:app:readonly（扫码确认后自动发布新版本）；或在飞书开放平台「权限管理」开通这些 scope 后在「版本管理」发布新版本（敏感权限可能需企业管理员审批）。另外，目标文档需对本应用可见（文档分享设置或知识库成员包含应用所在范围）。"
 
 func docFail(err error) int {
 	fmt.Fprintln(os.Stderr, feishu.Sanitize(err.Error()))
@@ -23,9 +23,9 @@ func docFail(err error) int {
 func cmdDocRead(configPath string, args []string) int {
 	fs := newFlagSet("doc-read")
 	addConfigFlag(fs, &configPath)
-	urlFlag := fs.String("url", "", "飞书文档链接（/docx/、/wiki/、/sheets/）")
+	urlFlag := fs.String("url", "", "飞书文档链接（/docx/、/wiki/、/sheets/、/base/）")
 	tokenFlag := fs.String("token", "", "文档 token（与 --type 配合）")
-	typeFlag := fs.String("type", "", "token 类型：docx|wiki|sheet")
+	typeFlag := fs.String("type", "", "token 类型：docx|wiki|sheet|bitable")
 	outFlag := fs.String("out", "", "输出到文件（默认 stdout）")
 	rawFlag := fs.Bool("raw", false, "docx 只输出纯文本（raw_content 风格，由 blocks 提取）")
 	if !parseFlags(fs, args) {
@@ -48,7 +48,7 @@ func cmdDocRead(configPath string, args []string) int {
 		}
 		ref = docread.Ref{Kind: kind, Token: strings.TrimSpace(*tokenFlag)}
 	default:
-		fmt.Fprintln(os.Stderr, "需要 --url <链接> 或 --token <token> --type <docx|wiki|sheet>")
+		fmt.Fprintln(os.Stderr, "需要 --url <链接> 或 --token <token> --type <docx|wiki|sheet|bitable>")
 		return 2
 	}
 	rt, code := runtimeOrFail(configPath)
@@ -115,6 +115,24 @@ func readDocMarkdown(ctx context.Context, rt *runtime, ref docread.Ref, raw bool
 			out.WriteString("\n")
 		}
 		return out.String(), nil
+	case docread.KindBitable:
+		metas, err := rt.client.BitableTables(ctx, ref.Token)
+		if err != nil {
+			return "", fmt.Errorf("读取多维表格数据表清单失败: %w", err)
+		}
+		var tables []docread.BitableTable
+		for _, m := range metas {
+			fields, err := rt.client.BitableFields(ctx, ref.Token, m.TableID)
+			if err != nil {
+				return "", fmt.Errorf("读取数据表「%s」字段失败: %w", m.Name, err)
+			}
+			records, err := rt.client.BitableRecords(ctx, ref.Token, m.TableID, 5000)
+			if err != nil {
+				return "", fmt.Errorf("读取数据表「%s」记录失败: %w", m.Name, err)
+			}
+			tables = append(tables, docread.BitableTable{Name: m.Name, Fields: fields, Records: records})
+		}
+		return docread.BitableToMarkdown("", tables), nil
 	default:
 		return "", fmt.Errorf("不支持的文档类型 %q", ref.Kind)
 	}

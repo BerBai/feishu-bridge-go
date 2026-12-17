@@ -14,9 +14,10 @@ import (
 type Kind string
 
 const (
-	KindDocx  Kind = "docx"
-	KindWiki  Kind = "wiki"
-	KindSheet Kind = "sheet"
+	KindDocx    Kind = "docx"
+	KindWiki    Kind = "wiki"
+	KindSheet   Kind = "sheet"
+	KindBitable Kind = "bitable"
 )
 
 // Ref 一次文档引用的解析结果。
@@ -56,10 +57,10 @@ func ParseURL(raw string) (Ref, error) {
 		case "docs":
 			return Ref{}, fmt.Errorf("旧版文档（/docs/）不支持 docx 接口读取，请在飞书中转为新版文档后重试")
 		case "base", "bitable":
-			return Ref{}, fmt.Errorf("多维表格（/base/）暂不支持 doc-read")
+			return Ref{Kind: KindBitable, Token: token}, nil
 		}
 	}
-	return Ref{}, fmt.Errorf("无法从链接识别文档类型（需 /docx/、/wiki/ 或 /sheets/ 路径）: %s", raw)
+	return Ref{}, fmt.Errorf("无法从链接识别文档类型（需 /docx/、/wiki/、/sheets/ 或 /base/ 路径）: %s", raw)
 }
 
 // ParseType 把 --type 参数归一化。
@@ -71,8 +72,10 @@ func ParseType(s string) (Kind, error) {
 		return KindWiki, nil
 	case "sheet", "sheets", "spreadsheet":
 		return KindSheet, nil
+	case "bitable", "base":
+		return KindBitable, nil
 	default:
-		return "", fmt.Errorf("未知 --type %q（可选 docx|wiki|sheet）", s)
+		return "", fmt.Errorf("未知 --type %q（可选 docx|wiki|sheet|bitable）", s)
 	}
 }
 
@@ -94,7 +97,7 @@ func ResolveWikiNode(objType, objToken, title string) (WikiTarget, error) {
 	case "sheet":
 		return WikiTarget{Kind: KindSheet, Token: objToken, Title: title}, nil
 	case "bitable":
-		return WikiTarget{}, fmt.Errorf("wiki 节点是多维表格（bitable），doc-read 暂不支持")
+		return WikiTarget{Kind: KindBitable, Token: objToken, Title: title}, nil
 	case "mindnote", "slides", "file", "board":
 		return WikiTarget{}, fmt.Errorf("wiki 节点类型 %s 暂不支持 doc-read", objType)
 	default:
@@ -283,7 +286,7 @@ func BlocksToMarkdown(blocks []*larkdocx.Block, title string) string {
 		case b.Sheet != nil:
 			out.WriteString("[嵌入电子表格: token=" + strp(b.Sheet.Token) + "，可用 bridge doc-read --token <token> --type sheet 读取]\n\n")
 		case b.Bitable != nil:
-			out.WriteString("[嵌入多维表格: token=" + strp(b.Bitable.Token) + "，doc-read 暂不支持]\n\n")
+			out.WriteString("[嵌入多维表格: token=" + strp(b.Bitable.Token) + "，可用 bridge doc-read --token <token> --type bitable 读取]\n\n")
 		case b.Iframe != nil:
 			out.WriteString("[嵌入网页: " + strp(b.Iframe.Component.Url) + "]\n\n")
 		default:
