@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -159,6 +161,36 @@ type Client struct {
 	sdk        *lark.Client
 	usage      *usage.Tracker
 	httpClient *http.Client
+	// wsLastReadNano 是 WS 物理连接最近一次读到入站字节的时刻（unix 纳秒）。
+	// SDK 的 pong 处理不外露回调，事件又天然稀疏（夜间可数小时无事件），
+	// 没有这一信号就无法区分「安静但活着」与「连接已死」——2026-12-18 凌晨
+	// 看门狗 worker 正因此把 97 分钟日志静默误判为断线。由 WSDialer 的
+	// 读追踪连接在每次成功 Read 时更新，跨重连共享同一计数器。
+	wsLastReadNano atomic.Int64
+}
+
+// WSLastReadAt 返回 WS 连接最近一次入站读的时刻；从未拨通时为零值。
+func (c *Client) WSLastReadAt() time.Time {
+	n := c.wsLastReadNano.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
+// readTrackingConn 包装 WS 底层连接，记录每次成功读到入站字节的时刻。
+// 经代理时拨号对象是代理连接，CONNECT 之后的字节即 WS 流量，同样计入。
+type readTrackingConn struct {
+	net.Conn
+	lastRead *atomic.Int64
+}
+
+func (c *readTrackingConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.lastRead.Store(time.Now().UnixNano())
+	}
+	return n, err
 }
 
 func New(cfg *config.Config, tracker *usage.Tracker) *Client {
@@ -546,6 +578,18 @@ func (c *Client) WSDialer() *websocket.Dialer {
 	d := *websocket.DefaultDialer
 	d.Proxy = http.ProxyFromEnvironment
 	d.HandshakeTimeout = 15 * time.Second
+	// 自定义拨号以便给每条物理连接套上读追踪：SDK 的读超时（pongWait）
+	// 是第一道防线，这里的入站字节时刻是 listen 自退与看门狗的独立判据，
+	// 不依赖 SDK 回调是否触发。拨通即打点，避免握手期被判无帧。
+	d.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		nd := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 15 * time.Second}
+		conn, err := nd.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		c.wsLastReadNano.Store(time.Now().UnixNano())
+		return &readTrackingConn{Conn: conn, lastRead: &c.wsLastReadNano}, nil
+	}
 	return &d
 }
 

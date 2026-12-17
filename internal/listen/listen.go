@@ -67,6 +67,9 @@ type Runner struct {
 
 	mu     sync.Mutex
 	health Health
+	// wsLastRead 返回 WS 物理连接最近一次入站读时刻（来自 feishu.Client 的
+	// 读追踪连接）；nil 表示无追踪（测试或旧接线），帧静默判活跳过。
+	wsLastRead func() time.Time
 	// notConnectedSince 记录 WS 最近一次离开 connected 的时刻，只在状态迁移时设置，
 	// 重复的 reconnecting/disconnected 回调不得重置它——SDK 重连重试会反复触发
 	// OnReconnecting，重置计时会让自退永远等不到阈值（2026-12-17 71 分钟断线根因之一）。
@@ -91,6 +94,9 @@ func NewRunner(cfg *config.Config, client *feishu.Client, inboxStore *inbox.Stor
 		Logf: func(string, ...any) {}, knownChats: inboxStore.KnownChatTypes(),
 		batches: map[string]*batchWindow{}, parentCache: map[string]parentResult{}, targetSelfCache: map[string]bool{},
 		health: Health{PID: os.Getpid(), WSState: "starting"},
+	}
+	if client != nil {
+		r.wsLastRead = client.WSLastReadAt
 	}
 	r.policy = policy.New(cfg, r.resolveParent, streaks)
 	r.sender = NewSender(cfg, client, inboxStore, outboxStore, streams)
@@ -205,6 +211,9 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.health.Reconnects++
 			r.markNotConnectedLocked()
 			r.mu.Unlock()
+			// 状态迁移必须打带时间戳的日志：SDK 自己的日志行无时间戳，
+			// 2026-12-18 凌晨的误判正源于无法从日志定位断开/重连时刻。
+			r.logf("飞书长连接重连中")
 			r.writeHealth()
 		},
 		OnReconnected: func() {
@@ -214,6 +223,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.consecutiveErrs = 0
 			r.notConnectedSince = time.Time{}
 			r.mu.Unlock()
+			r.logf("飞书长连接已重连")
 			r.writeHealth()
 			go r.backfill(runCtx)
 		},
@@ -222,6 +232,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.health.WSState = "disconnected"
 			r.markNotConnectedLocked()
 			r.mu.Unlock()
+			r.logf("飞书长连接已断开")
 			r.writeHealth()
 		},
 	})
@@ -284,6 +295,14 @@ func (r *Runner) markNotConnectedLocked() {
 	}
 }
 
+// frameStaleLimit 是「声称 connected 却长时间没有任何入站字节」的自退阈值。
+// 服务端 ping 间隔约 120 秒，pong 保证入站字节至少每约 120 秒一次；SDK 自带
+// 读超时（2×pingInterval+5s≈245s）是第一道防线，断线回调 + 120 秒非连接
+// 自退是第二道。这里是第三道：不依赖 SDK 回调、也不依赖服务端 ping 配置，
+// 专防 SDK 读超时失效或 ping 间隔被服务端调得极大时假 connected 长期存活。
+// 600 秒可容忍 ping 间隔至约 590 秒，不会误杀正常安静连接。
+const frameStaleLimit = 600 * time.Second
+
 func (r *Runner) selfExitReason() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -292,6 +311,11 @@ func (r *Runner) selfExitReason() string {
 	}
 	if !r.notConnectedSince.IsZero() && time.Since(r.notConnectedSince) > 120*time.Second {
 		return "not_connected_over_120s"
+	}
+	if r.notConnectedSince.IsZero() && r.wsLastRead != nil {
+		if last := r.wsLastRead(); !last.IsZero() && time.Since(last) > frameStaleLimit {
+			return "no_inbound_frame_over_600s"
+		}
 	}
 	return ""
 }
@@ -331,6 +355,15 @@ func (r *Runner) writeHealth() {
 	h := r.health
 	h.PID = os.Getpid()
 	h.UpdatedAt = nowFloat()
+	// LastFrameAt 取事件触达与物理连接入站读的较新者：pong 流量不触发事件，
+	// 只看事件会让安静时段的 last_frame_at 长时间停滞、无法判活。
+	if r.wsLastRead != nil {
+		if last := r.wsLastRead(); !last.IsZero() {
+			if f := float64(last.UnixNano()) / 1e9; f > h.LastFrameAt {
+				h.LastFrameAt = f
+			}
+		}
+	}
 	if r.notConnectedSince.IsZero() {
 		h.NotConnectedSince = 0
 	} else {

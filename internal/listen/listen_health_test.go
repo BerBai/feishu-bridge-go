@@ -59,3 +59,28 @@ func TestSelfExitAfterNotConnected120s(t *testing.T) {
 		t.Fatalf("connected 状态不应自退，got %q", got)
 	}
 }
+
+// 2026-12-18 凌晨回归：连接整夜安静（无事件）但 pong 流量正常时不得自退；
+// 真正假 connected（入站字节停滞超 600 秒）必须自退，且不依赖 SDK 回调。
+func TestSelfExitOnStaleInboundFrame(t *testing.T) {
+	stale := &Runner{wsLastRead: func() time.Time { return time.Now().Add(-601 * time.Second) }}
+	if got := stale.selfExitReason(); got != "no_inbound_frame_over_600s" {
+		t.Fatalf("入站字节停滞 601s 应自退，got %q", got)
+	}
+	quiet := &Runner{wsLastRead: func() time.Time { return time.Now().Add(-130 * time.Second) }}
+	if got := quiet.selfExitReason(); got != "" {
+		t.Fatalf("安静但 pong 正常（130s 前有入站字节）不应自退，got %q", got)
+	}
+	never := &Runner{wsLastRead: func() time.Time { return time.Time{} }}
+	if got := never.selfExitReason(); got != "" {
+		t.Fatalf("从未拨通时帧判活应跳过（由非连接计时兜底），got %q", got)
+	}
+	// 已在非连接计时中时优先报非连接原因，不被帧判活抢占。
+	both := &Runner{
+		notConnectedSince: time.Now().Add(-200 * time.Second),
+		wsLastRead:        func() time.Time { return time.Now().Add(-900 * time.Second) },
+	}
+	if got := both.selfExitReason(); got != "not_connected_over_120s" {
+		t.Fatalf("非连接超时应优先，got %q", got)
+	}
+}

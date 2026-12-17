@@ -7,22 +7,26 @@
 #   2. ws_state 非 connected 且 not_connected_since 超 180 秒 → 杀 listen 进程，
 #      run_listen 自重启循环会在 10 秒后重拉（listen 自身 120 秒自退是第一道，这里兜底）。
 #   3. health 过期（>120 秒）：进程在则杀进程待重拉，进程不在则拉起 run_listen。
+#   4. ws_state=connected 但 last_frame_at（物理连接入站字节时刻，含 pong）
+#      超 720 秒未更新 → 假 connected，杀进程待重拉（listen 自身 600 秒帧静默
+#      自退是第一道，这里兜底）。2026-12-18 凌晨教训：只看 ws_state 与日志
+#      静默会误判断线，必须有独立于 SDK 回调的帧时刻判据。
 set -u
 HEALTH="$HOME/workspace/muse-feishu-bridge/data/health.json"
 LOG="$HOME/workspace/muse-feishu-bridge/data/listen-go.log"
 now=$(date +%s)
 
-pid=0; ws_state=""; upd=0; ncs=0
+pid=0; ws_state=""; upd=0; ncs=0; frame=0
 if [ -f "$HEALTH" ]; then
-  read -r pid ws_state upd ncs <<EOF
+  read -r pid ws_state upd ncs frame <<EOF
 $(python3 -c "
 import json
 try:
     h = json.load(open('$HEALTH'))
-    print(int(h.get('pid') or 0), h.get('ws_state') or '', int(h.get('updated_at') or 0), int(h.get('not_connected_since') or 0))
+    print(int(h.get('pid') or 0), h.get('ws_state') or '', int(h.get('updated_at') or 0), int(h.get('not_connected_since') or 0), int(h.get('last_frame_at') or 0))
 except Exception:
-    print(0, '', 0, 0)
-" 2>/dev/null || echo "0  0 0")
+    print(0, '', 0, 0, 0)
+" 2>/dev/null || echo "0  0 0 0")
 EOF
 fi
 fresh=0
@@ -49,7 +53,19 @@ kill_listen() {
   return 1
 }
 
-if [ "$fresh" = 1 ] && [ "$ws_state" = "connected" ]; then exit 0; fi
+if [ "$fresh" = 1 ] && [ "$ws_state" = "connected" ]; then
+  # 假 connected 兜底：入站字节（pong/事件）超 720 秒未更新说明连接已死但
+  # 状态未迁移。last_frame_at=0（旧二进制或从未拨通）时不判，避免误杀。
+  if [ "$frame" -gt 0 ] && [ $((now-frame)) -gt 720 ]; then
+    if kill_listen; then
+      echo "$(date '+%F %T') watchdog: ws_state=connected 但 last_frame_at 已停滞 $((now-frame))s，杀 listen(pid=$pid) 待重拉" >>"$LOG"
+    else
+      echo "$(date '+%F %T') watchdog: 帧停滞 $((now-frame))s 但 pid=$pid 不可杀，拉起 run_listen" >>"$LOG"
+      nohup bash "$HOME/workspace/feishu-bridge-go/scripts/run_listen.sh" >/dev/null 2>&1 &
+    fi
+  fi
+  exit 0
+fi
 
 if [ "$fresh" = 1 ] && [ "$ws_state" != "connected" ]; then
   # 连接非 connected：有 not_connected_since 时按时长判；旧二进制无此字段时，
