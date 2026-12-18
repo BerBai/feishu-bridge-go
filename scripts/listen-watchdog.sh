@@ -93,6 +93,14 @@ if [ "$fresh" = 1 ] && [ "$ws_state" != "connected" ]; then
 fi
 
 # health 过期或缺失
+# health 记录的 pid 已死时直接拉起：pgrep -f 会匹配到含 bridge/listen 字样的
+# 探查命令行（如 agent 的 exec 命令），把「进程不在」误判成「进程在但 pid 不可杀」
+# 而无限等待（2026-12-19 06:05 实测卡死）。
+if [ "$pid" -gt 0 ] && ! kill -0 "$pid" 2>/dev/null; then
+  echo "$(date '+%F %T') watchdog: health 过期且记录 pid=$pid 已死，已拉起" >>"$LOG"
+  nohup bash "$HOME/workspace/feishu-bridge-go/scripts/run_listen.sh" >/dev/null 2>&1 &
+  exit 0
+fi
 if pgrep -f '[b]ridge .*listen' >/dev/null 2>&1; then
   if kill_listen; then
     echo "$(date '+%F %T') watchdog: health 过期($((now-upd))s)但进程在，杀 listen(pid=$pid) 待重拉" >>"$LOG"
