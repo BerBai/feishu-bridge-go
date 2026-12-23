@@ -478,17 +478,15 @@ func TestBotStreakCircuitBreaker(t *testing.T) {
 		r.SenderType = "app"
 		return r
 	}
-	d1 := ev.Evaluate(bot())
-	if d1.Features.BotStreak != 1 || d1.Features.CircuitBreaker {
-		t.Errorf("streak1 = %+v", d1.Features)
+	for i := 1; i < CircuitBreakerThreshold; i++ {
+		d := ev.Evaluate(bot())
+		if d.Features.BotStreak != i || d.Features.CircuitBreaker {
+			t.Errorf("streak%d = %+v, want no breaker below threshold", i, d.Features)
+		}
 	}
-	d2 := ev.Evaluate(bot())
-	if d2.Features.BotStreak != 2 || d2.Features.CircuitBreaker {
-		t.Errorf("streak2 = %+v", d2.Features)
-	}
-	d3 := ev.Evaluate(bot())
-	if d3.Features.BotStreak != 3 || !d3.Features.CircuitBreaker {
-		t.Errorf("streak3 should trip circuit breaker: %+v", d3.Features)
+	dTrip := ev.Evaluate(bot())
+	if dTrip.Features.BotStreak != CircuitBreakerThreshold || !dTrip.Features.CircuitBreaker {
+		t.Errorf("streak at threshold should trip circuit breaker: %+v", dTrip.Features)
 	}
 	// Owner message resets the streak.
 	d4 := ev.Evaluate(groupRec(ownerID))
@@ -522,12 +520,13 @@ func TestBotStreakNotResetByNonOwnerHuman(t *testing.T) {
 		r.SenderType = "app"
 		return r
 	}
-	ev.Evaluate(bot())
-	ev.Evaluate(bot())
+	for i := 1; i < CircuitBreakerThreshold; i++ {
+		ev.Evaluate(bot())
+	}
 	ev.Evaluate(groupRec(otherID)) // group_member, not owner
 	d := ev.Evaluate(bot())
-	if d.Features.BotStreak != 3 || !d.Features.CircuitBreaker {
-		t.Errorf("streak = %+v, want 3 with breaker (non-owner human does not reset)", d.Features)
+	if d.Features.BotStreak != CircuitBreakerThreshold || !d.Features.CircuitBreaker {
+		t.Errorf("streak = %+v, want threshold with breaker (non-owner human does not reset)", d.Features)
 	}
 }
 
@@ -543,13 +542,14 @@ func TestPeerBotsCountTowardStreak(t *testing.T) {
 		r.Mentions = []inbox.Mention{mentionSelf()}
 		return r
 	}
-	ev.Evaluate(peer())
-	ev.Evaluate(peer())
+	for i := 1; i < CircuitBreakerThreshold; i++ {
+		ev.Evaluate(peer())
+	}
 	d := ev.Evaluate(peer())
 	if !d.Accept {
 		t.Fatalf("peer should still be accepted: %+v", d)
 	}
-	if d.Features.BotStreak != 3 || !d.Features.CircuitBreaker {
+	if d.Features.BotStreak != CircuitBreakerThreshold || !d.Features.CircuitBreaker {
 		t.Errorf("peer streak = %+v, want breaker flagged (worker decides)", d.Features)
 	}
 }

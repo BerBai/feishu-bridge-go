@@ -22,6 +22,13 @@ type Decision struct {
 	Reason   string
 }
 
+// CircuitBreakerThreshold is the number of bot messages in a chat since the
+// owner's last message at which the circuit-breaker flag trips (relaxed
+// 3 -> 10 on 2026-12-23 per Jason: with four bots in the group, one round
+// of sync confirmations already exceeded 3). The flag is advisory; the
+// worker decides, and pure-ack loops should close well before this.
+const CircuitBreakerThreshold = 10
+
 type Evaluator struct {
 	cfg           *config.Config
 	parentResolve ParentResolver
@@ -192,7 +199,7 @@ func (e *Evaluator) applyStreak(rec *inbox.Record, dec *Decision) {
 	}
 	streak := e.streaks.Observe(rec.ChatID, IsBotSender(rec.SenderType), dec.Source == "owner")
 	dec.Features.BotStreak = streak
-	dec.Features.CircuitBreaker = streak >= 3
+	dec.Features.CircuitBreaker = streak >= CircuitBreakerThreshold
 }
 
 // DesignatedForStoredRecord re-evaluates the automatic Get gate for records
