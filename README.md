@@ -4,9 +4,11 @@ Go reimplementation of the Muse–Feishu bridge. It preserves the JSONL inbox/ou
 
 ## Commands
 
+Reply-format split (hybrid, owner-approved 2026-12-23): long-form reading content (reports, research, recaps) goes out as `send-post` rich text; decision buttons, streaming progress, and real tables stay on cards; short answers stay plain text. Markdown tables do not render inside post — use `send-card` table components for those.
+
 - `bridge setup` — create or update a Feishu bot app through the official one-click registration flow.
 - `bridge listen` — run the long-connection listener and outbox sender.
-- `bridge send`, `send-card`, `send-table`, `send-image` — queue and confirm delivery. `send`/`send-card`/`send-table` accept repeatable `--mention <open_id>:<显示名>` for real @ mentions (plain-text `@name` does not notify).
+- `bridge send`, `send-card`, `send-table`, `send-post`, `send-image` — queue and confirm delivery. `send`/`send-card`/`send-table`/`send-post` accept repeatable `--mention <open_id>:<显示名>` for real @ mentions (plain-text `@name` does not notify).
 - `bridge edit` — edit text/cards or update/close a streaming card.
 - `bridge progress` / `bridge heartbeat` — report task rounds and liveness to a streaming card; the listener watchdog warns (card note only) at 10m without progress and marks stuck at 20m (stuck cards carry retry/abandon buttons). Judging is phase-aware: `waiting_subagent`/`browser` thresholds double, `waiting_user` is exempt, a declared `quiet-until` restarts the warn→stuck ramp at its deadline, and a restarted listener grants pre-restart streams a 10m grace.
 - `bridge react`, `react-batch`, `unreact`, `done-silent`, `enqueue`, `flush`, `history`, `get-message`, `doctor`, `hook-poll`.

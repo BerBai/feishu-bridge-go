@@ -65,7 +65,9 @@ Required tenant scopes: `docx:document:readonly`, `wiki:wiki:readonly`, `sheets:
 
 ## Mentions, attachments, inbox rotation
 
-- Real @ mentions: plain-text `@name` does not notify. Use `--mention <open_id>:<显示名>` (repeatable) on `send`, `send-card`, or `send-table`; the bridge prepends `<at user_id="...">` tags (deduplicated against tags already in the text). Cards get the tags injected as a leading markdown element and into the text fallback.
+- Reply-format split (hybrid, owner-approved 2026-12-23): `bridge send-post --chat <id> --title <标题> --markdown-file <文件> [--mention ...] [--inbox-message-id <id>]` sends long-form Markdown as Feishu post rich text (single `md` tag; headings/lists/bold/quotes/code/links render, Markdown tables do not). Decision buttons, streaming cards, and real tables stay on `send-card`/`send-table`; short answers stay on `send`. Outbox entries use `payload_type=post` with a readable text fallback, so rollback senders degrade to text. Inbound post parsing preserves `md`/`code_block`/`hr` tags as Markdown.
+
+- Real @ mentions: plain-text `@name` does not notify. Use `--mention <open_id>:<显示名>` (repeatable) on `send`, `send-card`, `send-table`, or `send-post`; the bridge prepends `<at user_id="...">` tags (deduplicated against tags already in the text). Cards get the tags injected as a leading markdown element and into the text fallback; post gets a leading `at`-tag row.
 - Inbound attachments: standalone image/file/audio/video messages and images embedded in `post` rich text are downloaded to `data/attachments/<message_id>/` and recorded in inbox `attachments`; post text keeps the `[图片]` placeholder and appends the local path. Download failures are noted in the record text with the sanitized reason.
 - Inbox monthly rotation tolerates malformed lines: good lines archive as before, bad lines are isolated verbatim to `inbox.bad.jsonl` instead of blocking rotation. `doctor` prints `inbox_bad_lines` (current-file bad lines + isolated count). Rotation still never archives unprocessed (`status=new`) records.
 

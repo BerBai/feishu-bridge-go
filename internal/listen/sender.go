@@ -200,6 +200,19 @@ func (s *Sender) sendOne(ctx context.Context, entry *outbox.Record) (string, err
 			}
 		}
 		return mid, nil
+	case "post":
+		post, err := decodeCard(entry.Post)
+		if err != nil {
+			return "", err
+		}
+		if target := s.replyTarget(entry); target != "" {
+			mid, err := s.client.ReplyPost(ctx, target, post)
+			if err == nil {
+				return mid, nil
+			}
+			s.logf("outbox 引用回复 post 失败 %s，降级普通发送: %s", entry.QueueID, feishu.Sanitize(err.Error()))
+		}
+		return s.client.SendPost(ctx, entry.ChatID, post)
 	case "image":
 		if target := s.replyTarget(entry); target != "" {
 			mid, err := s.client.ReplyImage(ctx, target, entry.ImagePath)

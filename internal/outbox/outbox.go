@@ -32,6 +32,7 @@ type Record struct {
 
 	PayloadType     string          `json:"payload_type,omitempty"`
 	Card            json.RawMessage `json:"card,omitempty"`
+	Post            json.RawMessage `json:"post,omitempty"`
 	ImagePath       string          `json:"image_path,omitempty"`
 	ReplyTo         string          `json:"reply_to,omitempty"`
 	StreamID        string          `json:"stream_id,omitempty"`
@@ -46,7 +47,7 @@ var knownFields = map[string]bool{
 	"queue_id": true, "chat_id": true, "inbox_message_id": true, "kind": true,
 	"text": true, "status": true, "attempts": true, "next_retry_at": true,
 	"created_at": true, "last_error": true, "sent_message_id": true,
-	"claimed_by": true, "claimed_at": true, "payload_type": true, "card": true,
+	"claimed_by": true, "claimed_at": true, "payload_type": true, "card": true, "post": true,
 	"image_path": true, "reply_to": true, "stream_id": true,
 	"stream_message_id": true, "stream_seq": true, "stream_title": true,
 }
@@ -160,9 +161,9 @@ func (s *Store) Enqueue(rec *Record) (string, bool, error) {
 		rec.PayloadType = "text"
 	}
 	switch rec.PayloadType {
-	case "text", "card", "image":
+	case "text", "card", "image", "post":
 	default:
-		return "", false, fmt.Errorf("payload_type 只能是 text/card/image")
+		return "", false, fmt.Errorf("payload_type 只能是 text/card/image/post")
 	}
 	if rec.CreatedAt == 0 {
 		rec.CreatedAt = nowFloat()

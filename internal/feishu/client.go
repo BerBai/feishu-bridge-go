@@ -297,6 +297,33 @@ func (c *Client) ReplyCard(ctx context.Context, messageID string, card map[strin
 	return c.ReplyMessage(ctx, messageID, "interactive", content)
 }
 
+func marshalPost(post map[string]any) (string, error) {
+	b, err := json.Marshal(post)
+	if err != nil {
+		return "", err
+	}
+	if len(b) > MaxCardBytes {
+		return "", fmt.Errorf("post 超过 %dKB 本地上限（%d bytes），请拆分内容", MaxCardBytes/1024, len(b))
+	}
+	return string(b), nil
+}
+
+func (c *Client) SendPost(ctx context.Context, chatID string, post map[string]any) (string, error) {
+	content, err := marshalPost(post)
+	if err != nil {
+		return "", err
+	}
+	return c.createMessage(ctx, chatID, "post", content)
+}
+
+func (c *Client) ReplyPost(ctx context.Context, messageID string, post map[string]any) (string, error) {
+	content, err := marshalPost(post)
+	if err != nil {
+		return "", err
+	}
+	return c.ReplyMessage(ctx, messageID, "post", content)
+}
+
 func (c *Client) EditText(ctx context.Context, messageID, text string) (string, error) {
 	c.track("message.update")
 	b, _ := json.Marshal(map[string]string{"text": text})

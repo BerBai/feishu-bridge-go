@@ -72,6 +72,8 @@ func run(args []string) int {
 		return cmdSendTable(configPath, cmdArgs)
 	case "send-card":
 		return cmdSendCard(configPath, cmdArgs)
+	case "send-post":
+		return cmdSendPost(configPath, cmdArgs)
 	case "enqueue":
 		return cmdEnqueue(configPath, cmdArgs)
 	case "flush":
@@ -112,7 +114,7 @@ func run(args []string) int {
 func printUsage(w *os.File) {
 	fmt.Fprintln(w, "feishu-bridge-go v"+version)
 	fmt.Fprintln(w, "用法: bridge [--config config.yaml] <子命令> [参数]")
-	fmt.Fprintln(w, "子命令: doctor listen send send-image send-table send-card enqueue flush react react-batch unreact done-silent edit progress heartbeat history get-message doc-read setup hook-poll")
+	fmt.Fprintln(w, "子命令: doctor listen send send-image send-table send-card send-post enqueue flush react react-batch unreact done-silent edit progress heartbeat history get-message doc-read setup hook-poll")
 }
 
 type runtime struct {

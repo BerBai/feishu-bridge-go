@@ -254,8 +254,14 @@ func PostToTextAndImages(post map[string]any) (string, []string) {
 				continue
 			}
 			switch asString(el["tag"]) {
-			case "text":
+			case "text", "md":
+				// md 是整篇 Markdown（send-post 发出的形态，content_v2 保留原文）；
+				// 读回来时原样保留，其他 Bot 拿到的是干净 Markdown。
 				segs.WriteString(asString(el["text"]))
+			case "code_block":
+				segs.WriteString("```" + strings.ToLower(asString(el["language"])) + "\n" + asString(el["text"]) + "\n```")
+			case "hr":
+				segs.WriteString("---")
 			case "a":
 				if t := asString(el["text"]); t != "" {
 					segs.WriteString(t)

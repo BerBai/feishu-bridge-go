@@ -677,6 +677,74 @@ func cmdSendCard(configPath string, args []string) int {
 	return enqueueCardAndWait(rt, *chat, *inboxID, card, fallback, kind, cf.title, *async, *timeout, "卡片", !*streamOpen)
 }
 
+// cmdSendPost 发 post 富文本长文（混合分工：长文 post、决策/流式/真表格卡片、
+// 短答复纯文本）。Markdown 表格在 post 里不渲染，表格请用 send-card。
+func cmdSendPost(configPath string, args []string) int {
+	fs := newFlagSet("send-post")
+	addConfigFlag(fs, &configPath)
+	chat := fs.String("chat", "", "chat_id")
+	title := fs.String("title", "", "post 标题（可空）")
+	markdown := fs.String("markdown", "", "Markdown 正文")
+	markdownFile := fs.String("markdown-file", "", "Markdown 文件")
+	inboxID := fs.String("inbox-message-id", "", "收件箱 message_id")
+	timeout := fs.Int("timeout", 180, "等待发送确认秒数")
+	async := fs.Bool("async", false, "只入队即返")
+	var mentions stringList
+	fs.Var(&mentions, "mention", "真 @ 目标 <open_id>:<显示名>，可重复")
+	if !parseFlags(fs, args) || !requireFlags(fs, "chat") {
+		return 2
+	}
+	specs, err := feishu.ParseMentions(mentions)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	body, err := readTextArg(fs, "markdown", "markdown-file", *markdown, *markdownFile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	post, err := feishu.BuildPost(*title, body, specs)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	raw, err := json.Marshal(post)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "发送 post 失败: %v\n", err)
+		return 1
+	}
+	fallback := feishu.PostFallbackText(*title, body, specs)
+	rt, code := runtimeOrFail(configPath)
+	if rt == nil {
+		return code
+	}
+	kind := "progress"
+	if *inboxID != "" {
+		kind = "reply"
+	}
+	qid, isNew, err := rt.outbox.Enqueue(&outbox.Record{ChatID: *chat, InboxMessageID: *inboxID, Kind: kind, PayloadType: "post", Post: raw, Text: fallback, ReplyTo: *inboxID})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "发送 post 失败: %v\n", err)
+		return 1
+	}
+	if !isNew {
+		fmt.Printf("队列已存在同条目（幂等复用），queue_id=%s\n", qid)
+	}
+	if *async {
+		fmt.Printf("已入队，queue_id=%s\n", qid)
+		return 0
+	}
+	mid, err := waitForSent(context.Background(), rt.outbox, qid, time.Duration(*timeout)*time.Second)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "发送 post 失败: %v\n", err)
+		return 1
+	}
+	listen.CloseInboxDone(context.Background(), rt.client, rt.inbox, *inboxID, mid, fallback)
+	fmt.Printf("已发送 post，message_id=%s\n", mid)
+	return 0
+}
+
 func cmdEdit(configPath string, args []string) int {
 	fs := newFlagSet("edit")
 	addConfigFlag(fs, &configPath)
