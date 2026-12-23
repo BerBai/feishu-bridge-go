@@ -10,7 +10,13 @@ import (
 )
 
 type PeerRule struct {
-	OpenID        string `yaml:"open_id" json:"open_id"`
+	OpenID string `yaml:"open_id" json:"open_id"`
+	// AppID is the peer bot's application id (cli_...). History/backfill
+	// APIs report other bots' senders by app_id with an empty open_bot_id,
+	// while realtime events carry the open_id; without this mapping a peer
+	// message recovered by backfill never matches OpenID. Optional but
+	// required for peer acceptance on the backfill path.
+	AppID         string `yaml:"app_id,omitempty" json:"app_id,omitempty"`
 	ChatID        string `yaml:"chat_id" json:"chat_id"`
 	MentionOpenID string `yaml:"mention_open_id" json:"mention_open_id"`
 	Name          string `yaml:"name,omitempty" json:"name,omitempty"`
@@ -191,6 +197,7 @@ func (c *Config) normalize() error {
 	rules := c.Bridge.PeerRules[:0]
 	for _, r := range c.Bridge.PeerRules {
 		r.OpenID = strings.TrimSpace(r.OpenID)
+		r.AppID = strings.TrimSpace(r.AppID)
 		r.ChatID = strings.TrimSpace(r.ChatID)
 		r.MentionOpenID = strings.TrimSpace(r.MentionOpenID)
 		r.Name = strings.TrimSpace(r.Name)

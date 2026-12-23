@@ -60,7 +60,23 @@ func (c *Client) NormalizeEvent(event *larkim.P2MessageReceiveV1) *NormalizedMes
 	return rec
 }
 
-func (c *Client) senderOpenID(sender *larkim.Sender) string {
+// peerOpenIDByAppID maps a peer bot's app_id back to the open_id registered
+// in peer_rules for this chat. The history API identifies other bots by
+// app_id only (open_bot_id comes back empty), so backfilled peer messages
+// would otherwise never match the open_id-based peer rules.
+func (c *Client) peerOpenIDByAppID(appID, chatID string) string {
+	if appID == "" {
+		return ""
+	}
+	for _, rule := range c.cfg.Bridge.PeerRules {
+		if rule.AppID == appID && rule.ChatID == chatID {
+			return rule.OpenID
+		}
+	}
+	return ""
+}
+
+func (c *Client) senderOpenID(sender *larkim.Sender, chatID string) string {
 	if sender == nil {
 		return ""
 	}
@@ -72,8 +88,13 @@ func (c *Client) senderOpenID(sender *larkim.Sender) string {
 	if idType == "open_id" || idType == "" {
 		return id
 	}
-	if (idType == "app_id" || normalizeSenderType(deref(sender.SenderType)) == "app") && id == c.cfg.Feishu.AppID {
-		return c.cfg.Bridge.SelfOpenID
+	if idType == "app_id" || normalizeSenderType(deref(sender.SenderType)) == "app" {
+		if id == c.cfg.Feishu.AppID {
+			return c.cfg.Bridge.SelfOpenID
+		}
+		if openID := c.peerOpenIDByAppID(id, chatID); openID != "" {
+			return openID
+		}
 	}
 	return id
 }
@@ -102,7 +123,7 @@ func (c *Client) NormalizeHistory(item *larkim.Message, chatID, chatType string)
 		rec.ChatID = chatID
 	}
 	if item.Sender != nil {
-		rec.OpenID = c.senderOpenID(item.Sender)
+		rec.OpenID = c.senderOpenID(item.Sender, rec.ChatID)
 		rec.SenderType = normalizeSenderType(deref(item.Sender.SenderType))
 	}
 	for _, m := range item.Mentions {
@@ -116,6 +137,8 @@ func (c *Client) NormalizeHistory(item *larkim.Message, chatID, chatType string)
 			mention.OpenID = id
 		} else if idType == "app_id" && id == c.cfg.Feishu.AppID {
 			mention.OpenID = c.cfg.Bridge.SelfOpenID
+		} else if idType == "app_id" {
+			mention.OpenID = c.peerOpenIDByAppID(id, rec.ChatID)
 		}
 		rec.Mentions = append(rec.Mentions, mention)
 	}

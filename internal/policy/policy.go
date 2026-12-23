@@ -59,7 +59,10 @@ func PeerRuleMatch(cfg *config.Config, rec *inbox.Record) *config.PeerRule {
 	}
 	for i := range cfg.Bridge.PeerRules {
 		rule := &cfg.Bridge.PeerRules[i]
-		if rec.OpenID != rule.OpenID || rec.ChatID != rule.ChatID {
+		// Backfill normalization maps a peer's app_id to its open_id, but
+		// accept the raw app_id too so records built by any other path
+		// still match the same rule.
+		if (rec.OpenID != rule.OpenID && (rule.AppID == "" || rec.OpenID != rule.AppID)) || rec.ChatID != rule.ChatID {
 			continue
 		}
 		for _, m := range rec.Mentions {

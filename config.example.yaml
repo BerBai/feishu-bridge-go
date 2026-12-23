@@ -8,6 +8,9 @@ bridge:
     - ou_xxx
   self_open_id: ou_bot_xxx
   self_name: 小满
+  # peer_rules: [{name: 阿澈, open_id: ou_peer, app_id: cli_peer, chat_id: oc_group, mention_open_id: ou_bot_xxx, mention_name: 小满}]
+  # app_id 是对方 Bot 的应用 ID：历史补拉接口只给 app_id、不给 open_id，
+  # 不填 app_id 则断线补拉回来的 peer 消息会被判 non-peer bot 忽略。
   peer_rules: []
 policy:
   group_policy: allowlist
