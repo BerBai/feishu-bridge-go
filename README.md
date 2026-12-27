@@ -8,7 +8,7 @@ Reply-format split (hybrid, owner-approved 2026-12-23): long-form reading conten
 
 - `bridge setup` — create or update a Feishu bot app through the official one-click registration flow.
 - `bridge listen` — run the long-connection listener and outbox sender.
-- `bridge send`, `send-card`, `send-table`, `send-post`, `send-image` — queue and confirm delivery. `send`/`send-card`/`send-table`/`send-post` accept repeatable `--mention <open_id>:<显示名>` for real @ mentions (plain-text `@name` does not notify).
+- `bridge send`, `send-card`, `send-table`, `send-post`, `send-image`, `send-file` — queue and confirm delivery. `send`/`send-card`/`send-table`/`send-post` accept repeatable `--mention <open_id>:<显示名>` for real @ mentions (plain-text `@name` does not notify).
 - `bridge edit` — edit text/cards or update/close a streaming card.
 - `bridge progress` / `bridge heartbeat` — report task rounds and liveness to a streaming card; the listener watchdog warns (card note only) at 10m without progress and marks stuck at 20m (stuck cards carry retry/abandon buttons). Judging is phase-aware: `waiting_subagent`/`browser` thresholds double, `waiting_user` is exempt, a declared `quiet-until` restarts the warn→stuck ramp at its deadline, and a restarted listener grants pre-restart streams a 10m grace.
 - `bridge react`, `react-batch`, `unreact`, `done-silent`, `enqueue`, `flush`, `history`, `get-message`, `doctor`, `hook-poll`.
@@ -18,3 +18,5 @@ Reply-format split (hybrid, owner-approved 2026-12-23): long-form reading conten
 Configuration defaults to `config.yaml`; pass `--config <path>` before the subcommand for another instance. Runtime data is stored beside the configured inbox path.
 
 See `docs/OPERATIONS.md` for switching and rollback notes.
+
+Release notes and per-bot upgrade checklists: see `CHANGELOG.md`. Peer bots should register each other with both `open_id` and `app_id` in `peer_rules` (doctor warns when `app_id` is missing); `bridge doctor` prints the bot's own full app_id for mutual registration.

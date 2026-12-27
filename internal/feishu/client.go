@@ -431,6 +431,85 @@ func (c *Client) SendImage(ctx context.Context, chatID, path string) (string, er
 	return c.createMessage(ctx, chatID, "image", string(b))
 }
 
+// feishuFileType maps a local file extension to the file_type enum of
+// POST /im/v1/files. Anything without a dedicated type (zip/tar/json/...)
+// goes as "stream", which Feishu delivers as a plain downloadable file.
+func feishuFileType(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".pdf":
+		return "pdf"
+	case ".doc", ".docx":
+		return "doc"
+	case ".xls", ".xlsx":
+		return "xls"
+	case ".ppt", ".pptx":
+		return "ppt"
+	case ".mp4":
+		return "mp4"
+	case ".opus":
+		return "opus"
+	default:
+		return "stream"
+	}
+}
+
+const MaxUploadFileBytes = 30 * 1024 * 1024
+
+func (c *Client) UploadFile(ctx context.Context, path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.Size() == 0 {
+		return "", fmt.Errorf("飞书上传文件失败: 文件为空 (%s)", filepath.Base(path))
+	}
+	if info.Size() > MaxUploadFileBytes {
+		return "", fmt.Errorf("飞书上传文件失败: 文件超过 30MB 上限 (%s, %d bytes)", filepath.Base(path), info.Size())
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	c.track("file.create")
+	req := larkim.NewCreateFileReqBuilder().
+		Body(larkim.NewCreateFileReqBodyBuilder().
+			FileType(feishuFileType(path)).
+			FileName(filepath.Base(path)).
+			File(f).
+			Build()).
+		Build()
+	resp, err := c.sdk.Im.V1.File.Create(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	if err := apiError(resp.Code, resp.Msg, resp.Header); err != nil {
+		return "", err
+	}
+	if resp.Data == nil || resp.Data.FileKey == nil {
+		return "", fmt.Errorf("飞书上传文件失败: 响应无 file_key")
+	}
+	return *resp.Data.FileKey, nil
+}
+
+func (c *Client) ReplyFile(ctx context.Context, messageID, path string) (string, error) {
+	key, err := c.UploadFile(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	b, _ := json.Marshal(map[string]string{"file_key": key})
+	return c.ReplyMessage(ctx, messageID, "file", string(b))
+}
+
+func (c *Client) SendFile(ctx context.Context, chatID, path string) (string, error) {
+	key, err := c.UploadFile(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	b, _ := json.Marshal(map[string]string{"file_key": key})
+	return c.createMessage(ctx, chatID, "file", string(b))
+}
+
 func readLimited(r io.Reader, kind, key string) ([]byte, error) {
 	if r == nil {
 		return nil, fmt.Errorf("下载%s失败: 响应无文件内容 (key=%s)", kind, key)

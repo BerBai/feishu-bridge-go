@@ -4,3 +4,5 @@ data/
 /bridge
 bin/
 dist/
+*.bak
+*.bak-*

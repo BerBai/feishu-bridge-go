@@ -36,6 +36,26 @@ type Bridge struct {
 	PeerRules    []PeerRule `yaml:"peer_rules"`
 	SelfOpenID   string     `yaml:"self_open_id,omitempty"`
 	SelfName     string     `yaml:"self_name,omitempty"`
+	// BackfillIntervalSeconds is the periodic history-backfill cadence
+	// while connected (0 disables). Realtime events occasionally never
+	// arrive even on a healthy connection (observed 2026-12-27: peer
+	// messages only recovered by backfill), so reconnect-only backfill
+	// is not enough. Default 60 when unset; set explicitly to 0 to
+	// disable, negative is treated as 0. Distinguishing unset from 0
+	// needs a pointer because 0 is a meaningful explicit value.
+	BackfillIntervalSeconds *int `yaml:"backfill_interval_seconds,omitempty"`
+}
+
+// BackfillInterval returns the effective periodic-backfill interval in
+// seconds: 60 by default, 0 when explicitly disabled.
+func (b Bridge) BackfillInterval() int {
+	if b.BackfillIntervalSeconds == nil {
+		return 60
+	}
+	if *b.BackfillIntervalSeconds < 0 {
+		return 0
+	}
+	return *b.BackfillIntervalSeconds
 }
 
 type Policy struct {

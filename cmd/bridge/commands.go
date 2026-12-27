@@ -44,7 +44,15 @@ func cmdDoctor(configPath string, args []string) int {
 		return 1
 	}
 	fmt.Printf("config: %s\n", cfg.Path)
-	fmt.Printf("app_id: %s\n", maskAppID(cfg.Feishu.AppID))
+	// Own app_id in full: it is a public identifier (visible to every
+	// group member via message sender metadata), not a credential, and
+	// peers need it for ou_+app_id dual registration. Masking it forced
+	// owners to read the secret-bearing config just to self-report
+	// (2026-12-27). The app_secret is never printed.
+	fmt.Printf("app_id: %s\n", cfg.Feishu.AppID)
+	if rev := listen.BuildRevision(); rev != "" {
+		fmt.Printf("build_revision: %s\n", rev)
+	}
 	fmt.Printf("domain: %s\n", cfg.Feishu.Domain)
 	fmt.Printf("inbox_path: %s\n", cfg.Bridge.InboxPath)
 	fmt.Printf("data_dir: %s\n", cfg.DataDir())
@@ -61,8 +69,14 @@ func cmdDoctor(configPath string, args []string) int {
 	fmt.Printf("self_name: %s\n", cfg.Bridge.SelfName)
 	fmt.Printf("peer_rules: %d\n", len(cfg.Bridge.PeerRules))
 	for _, r := range cfg.Bridge.PeerRules {
-		fmt.Printf("  - %s open_id=%s chat_id=%s mention_open_id=%s mention_name=%s\n", r.Name, r.OpenID, r.ChatID, r.MentionOpenID, r.MentionName)
+		fmt.Printf("  - %s open_id=%s app_id=%s chat_id=%s mention_open_id=%s mention_name=%s\n", r.Name, r.OpenID, r.AppID, r.ChatID, r.MentionOpenID, r.MentionName)
+		if strings.HasPrefix(r.OpenID, "cli_") {
+			fmt.Printf("    警告: %s 的 open_id 是 cli_ 形式（双条目 hack），请把该值移到 app_id 字段并填回 ou_ open_id，否则条数与识别口径都会对不上\n", r.Name)
+		} else if r.AppID == "" {
+			fmt.Printf("    警告: %s 缺 app_id，断线补拉与未知 sender 救援都识别不了它（只剩 realtime open_id 一条路）\n", r.Name)
+		}
 	}
+	fmt.Printf("backfill_interval_seconds: %d\n", cfg.Bridge.BackfillInterval())
 	fmt.Printf("policy: group_policy=%s allow_bots=%s collective_names=%s reaction_commands=%s\n", cfg.Policy.GroupPolicy, cfg.Policy.AllowBots, strings.Join(cfg.Policy.CollectiveNames, ","), formatReactionCommands(cfg.Policy.ReactionCommands))
 	fmt.Printf("batch: quiet_ms=%d max_ms=%d\n", cfg.Batch.QuietMS, cfg.Batch.MaxMS)
 	fmt.Printf("stream: min_interval_ms=%d max_updates=%d warn_after_seconds=%d stuck_after_seconds=%d heartbeat_stale_seconds=%d stuck_heartbeat_seconds=%d watch_interval_seconds=%d\n", cfg.Stream.MinIntervalMS, cfg.Stream.MaxUpdates, cfg.Stream.WarnAfterSeconds, cfg.Stream.StuckAfterSeconds, cfg.Stream.HeartbeatStaleSeconds, cfg.Stream.StuckHeartbeatSeconds, cfg.Stream.WatchIntervalSeconds)
@@ -126,13 +140,6 @@ func printOpenStreams(cfg *config.Config) {
 	fmt.Printf("streams_open: %d stuck=%d longest_no_progress_seconds=%.0f\n", len(open), stuck, longest)
 }
 
-func maskAppID(id string) string {
-	if len(id) <= 6 {
-		return "***"
-	}
-	return id[:6] + "***"
-}
-
 func formatReactionCommands(m map[string]string) string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -159,6 +166,15 @@ func printHealth(cfg *config.Config) {
 	}
 	age := float64(time.Now().UnixNano())/1e9 - h.UpdatedAt
 	fmt.Printf("health: ws_state=%s pid=%d updated_age_seconds=%.0f reconnects=%d", h.WSState, h.PID, age, h.Reconnects)
+	if h.Version != "" {
+		fmt.Printf(" listen_version=%s", h.Version)
+	}
+	if h.BuildRevision != "" {
+		fmt.Printf(" listen_build=%s", h.BuildRevision)
+	}
+	if h.LastBackfillAt > 0 {
+		fmt.Printf(" last_backfill_age_seconds=%.0f", float64(time.Now().UnixNano())/1e9-h.LastBackfillAt)
+	}
 	if h.ExitReason != "" {
 		fmt.Printf(" exit_reason=%s", h.ExitReason)
 	}
@@ -166,6 +182,19 @@ func printHealth(cfg *config.Config) {
 		fmt.Printf(" backfill_degraded=%s", strings.Join(h.BackfillDegraded, ","))
 	}
 	fmt.Println()
+	if len(h.BackfillDegraded) > 0 {
+		fmt.Println("警告: 上述会话补拉降级，缺 im:message.group_msg，需应用管理员开通并发布新版本，Bot 无法自愈")
+	}
+	// Version drift: disk binary newer than the running listen build
+	// means new peer_rules / signals are not live yet. The watchdog
+	// repulls on binary_mtime drift; doctor just makes it visible.
+	if h.BinaryMTime > 0 {
+		if disk := listen.BinaryMTime(); disk > h.BinaryMTime+2 {
+			fmt.Printf("警告: listen 运行版旧于磁盘二进制（运行版构建时刻 %.0f，磁盘 %.0f），新登记/新信号未生效，等看门狗重拉或重启 listen\n", h.BinaryMTime, disk)
+		}
+	} else if h.Version == "" && age <= 120 {
+		fmt.Println("警告: 运行中 listen 是旧版（health 无版本字段），无法判断版本漂移，pull 新版后重拉一次")
+	}
 	if age > 120 {
 		fmt.Println("警告: health 心跳超过 120 秒，listen 可能假死或未运行")
 	}
@@ -209,6 +238,7 @@ func cmdListen(configPath string, args []string) int {
 		fmt.Fprintf(os.Stderr, "listen 初始化失败: %v\n", err)
 		return 1
 	}
+	runner.Version = version
 	runner.Logf = func(format string, args ...any) {
 		fmt.Printf("%s %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
 	}
@@ -359,6 +389,52 @@ func cmdSendImage(configPath string, args []string) int {
 	}
 	listen.CloseInboxDone(context.Background(), rt.client, rt.inbox, *inboxID, mid, "[图片："+filepath.Base(*image)+"]")
 	fmt.Printf("已发送图片，message_id=%s\n", mid)
+	return 0
+}
+
+// cmdSendFile sends a local file as a Feishu file message, directly (not via
+// outbox): the running listen binary predates the "file" payload type and its
+// sender would claim a queued file entry and fall back to plain text. Direct
+// send avoids that race and leaves the running listen untouched. It does not
+// close the inbox record; the caller sends the closing text reply separately
+// (outbox allows only one reply per inbox id). --reply-to quotes a real
+// om_ message id when given.
+func cmdSendFile(configPath string, args []string) int {
+	fs := newFlagSet("send-file")
+	addConfigFlag(fs, &configPath)
+	chat := fs.String("chat", "", "chat_id")
+	file := fs.String("file", "", "本地文件路径")
+	replyTo := fs.String("reply-to", "", "引用回复的飞书 message_id（om_ 开头，可选）")
+	timeout := fs.Int("timeout", 180, "发送超时秒数")
+	if !parseFlags(fs, args) || !requireFlags(fs, "chat", "file") {
+		return 2
+	}
+	if _, err := os.Stat(*file); err != nil {
+		fmt.Fprintf(os.Stderr, "发文件失败: %v\n", err)
+		return 1
+	}
+	rt, code := runtimeOrFail(configPath)
+	if rt == nil {
+		return code
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeout)*time.Second)
+	defer cancel()
+	var mid string
+	var err error
+	if *replyTo != "" {
+		mid, err = rt.client.ReplyFile(ctx, *replyTo, *file)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "引用回复文件失败，降级普通发送: %v\n", err)
+			mid, err = rt.client.SendFile(ctx, *chat, *file)
+		}
+	} else {
+		mid, err = rt.client.SendFile(ctx, *chat, *file)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "发文件失败: %v\n", err)
+		return 1
+	}
+	fmt.Printf("已发送文件，message_id=%s\n", mid)
 	return 0
 }
 
@@ -1123,6 +1199,7 @@ func cmdGetMessage(configPath string, args []string) int {
 	fs := newFlagSet("get-message")
 	addConfigFlag(fs, &configPath)
 	messageID := fs.String("message-id", "", "message_id")
+	maxRunes := fs.Int("max-runes", 0, "正文最多输出字数（0=全文，默认全文）")
 	if !parseFlags(fs, args) || !requireFlags(fs, "message-id") {
 		return 2
 	}
@@ -1151,7 +1228,25 @@ func cmdGetMessage(configPath string, args []string) int {
 		}
 		fmt.Printf("mentions: %s\n", strings.Join(parts, ", "))
 	}
-	fmt.Printf("text: %s\n", firstRunes(msg.Text, 500))
+	if msg.OpenID != "" {
+		fmt.Printf("sender_open_id: %s\n", msg.OpenID)
+	}
+	if msg.SenderType != "" {
+		fmt.Printf("sender_type: %s\n", msg.SenderType)
+	}
+	if msg.SenderAppID != "" {
+		fmt.Printf("sender_app_id: %s\n", msg.SenderAppID)
+	}
+	if msg.CreateTime != "" {
+		fmt.Printf("create_time: %s\n", msg.CreateTime)
+	}
+	// Full text by default: the old 500-rune cap made dropped peer
+	// reports unrecoverable in full (2026-12-27). --max-runes opts in.
+	if *maxRunes > 0 {
+		fmt.Printf("text: %s\n", firstRunes(msg.Text, *maxRunes))
+	} else {
+		fmt.Printf("text: %s\n", msg.Text)
+	}
 	return 0
 }
 

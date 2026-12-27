@@ -547,3 +547,20 @@ bridge:
 		t.Errorf("InboxPath = %q", cfg.Bridge.InboxPath)
 	}
 }
+
+func TestBackfillIntervalDefaultAndExplicitZero(t *testing.T) {
+	var b Bridge
+	if got := b.BackfillInterval(); got != 60 {
+		t.Fatalf("unset 应默认 60, got %d", got)
+	}
+	zero := 0
+	b.BackfillIntervalSeconds = &zero
+	if got := b.BackfillInterval(); got != 0 {
+		t.Fatalf("显式 0 应关闭, got %d", got)
+	}
+	neg := -5
+	b.BackfillIntervalSeconds = &neg
+	if got := b.BackfillInterval(); got != 0 {
+		t.Fatalf("负数应按关闭处理, got %d", got)
+	}
+}

@@ -3,6 +3,7 @@ package policy
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -360,7 +361,7 @@ func TestPeerBotRejectedCases(t *testing.T) {
 			rec.Mentions = []inbox.Mention{mentionSelf()}
 			tc.mutate(cfg, rec)
 			dec := New(cfg, nil, nil).Evaluate(rec)
-			if dec.Accept || dec.Reason != "non-peer bot" {
+			if dec.Accept || !strings.HasPrefix(dec.Reason, "non-peer bot") {
 				t.Errorf("dec = %+v, want non-peer bot rejection", dec)
 			}
 		})
@@ -374,7 +375,7 @@ func TestNonPeerBotRejected(t *testing.T) {
 		rec.SenderType = senderType
 		rec.Mentions = []inbox.Mention{mentionSelf()}
 		dec := ev.Evaluate(rec)
-		if dec.Accept || dec.Reason != "non-peer bot" {
+		if dec.Accept || !strings.HasPrefix(dec.Reason, "non-peer bot") {
 			t.Errorf("sender_type %q: dec = %+v", senderType, dec)
 		}
 	}
@@ -708,5 +709,50 @@ func TestPeerRuleMatchDirect(t *testing.T) {
 	cfg2.Bridge.PeerRules = nil
 	if rule := PeerRuleMatch(cfg2, rec); rule != nil {
 		t.Errorf("no rules should not match: %+v", rule)
+	}
+}
+
+// 2026-12-27 回归：新 Bot 按 mention 视角 open_id 登记后，realtime
+// sender open_id 对不上、真 @ 被丢。sender_app_id（history/get-message
+// 回查得到）必须能独立匹配 peer_rules 的 app_id。
+func TestPeerBotMatchedBySenderAppID(t *testing.T) {
+	cfg := testCfg()
+	cfg.Bridge.PeerRules[0].AppID = "cli_peer_fake"
+	rec := groupRec("ou_sender_perspective_differs")
+	rec.SenderType = "app"
+	rec.SenderAppID = "cli_peer_fake"
+	rec.Mentions = []inbox.Mention{mentionSelf()}
+	dec := New(cfg, nil, nil).Evaluate(rec)
+	if !dec.Accept || dec.Source != "peer_bot" {
+		t.Fatalf("sender_app_id 应匹配 peer: %+v", dec)
+	}
+	if !HasPeerRulesForChat(cfg, groupID) {
+		t.Fatal("HasPeerRulesForChat 应为 true（有 app_id 的规则）")
+	}
+	cfg.Bridge.PeerRules[0].AppID = ""
+	if HasPeerRulesForChat(cfg, groupID) {
+		t.Fatal("无 app_id 的规则不应触发救援回查")
+	}
+}
+
+func TestNonPeerBotReasonDistinguishesCases(t *testing.T) {
+	cfg := testCfg()
+	stranger := groupRec("ou_stranger_bot")
+	stranger.SenderType = "app"
+	stranger.Mentions = []inbox.Mention{mentionSelf()}
+	if got := NonPeerBotReason(cfg, stranger); got != "non-peer bot: sender not in peer_rules" {
+		t.Errorf("stranger reason = %q", got)
+	}
+	noMention := groupRec(peerID)
+	noMention.SenderType = "app"
+	if got := NonPeerBotReason(cfg, noMention); !strings.Contains(got, "did not mention self") {
+		t.Errorf("no-mention reason = %q", got)
+	}
+	wrongChat := groupRec(peerID)
+	wrongChat.SenderType = "app"
+	wrongChat.ChatID = "oc_other_group"
+	wrongChat.Mentions = []inbox.Mention{mentionSelf()}
+	if got := NonPeerBotReason(cfg, wrongChat); !strings.Contains(got, "unregistered chat") {
+		t.Errorf("wrong-chat reason = %q", got)
 	}
 }

@@ -17,7 +17,7 @@ import (
 	"github.com/BerBai/feishu-bridge-go/internal/usage"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -68,6 +68,8 @@ func run(args []string) int {
 		return cmdSend(configPath, cmdArgs)
 	case "send-image":
 		return cmdSendImage(configPath, cmdArgs)
+	case "send-file":
+		return cmdSendFile(configPath, cmdArgs)
 	case "send-table":
 		return cmdSendTable(configPath, cmdArgs)
 	case "send-card":
@@ -114,7 +116,7 @@ func run(args []string) int {
 func printUsage(w *os.File) {
 	fmt.Fprintln(w, "feishu-bridge-go v"+version)
 	fmt.Fprintln(w, "用法: bridge [--config config.yaml] <子命令> [参数]")
-	fmt.Fprintln(w, "子命令: doctor listen send send-image send-table send-card send-post enqueue flush react react-batch unreact done-silent edit progress heartbeat history get-message doc-read setup hook-poll")
+	fmt.Fprintln(w, "子命令: doctor listen send send-image send-file send-table send-card send-post enqueue flush react react-batch unreact done-silent edit progress heartbeat history get-message doc-read setup hook-poll")
 }
 
 type runtime struct {

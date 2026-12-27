@@ -77,28 +77,92 @@ func mentionMatchesSelf(cfg *config.Config, m inbox.Mention) bool {
 	return cfg.Bridge.SelfName != "" && m.Name == cfg.Bridge.SelfName
 }
 
+// peerSenderMatches reports whether the record's sender is the peer in
+// rule, by open_id, by raw app_id in the open_id slot, or by the stable
+// sender_app_id captured from the history API. The last form matters
+// when a rule was registered from mention-perspective open_ids: the
+// realtime sender open_id of a newly added bot may not equal the
+// mention open_id, but its app_id is unambiguous.
+func peerSenderMatches(rule *config.PeerRule, rec *inbox.Record) bool {
+	if rec.OpenID == rule.OpenID {
+		return true
+	}
+	if rule.AppID == "" {
+		return false
+	}
+	return rec.OpenID == rule.AppID || rec.SenderAppID == rule.AppID
+}
+
+func peerMentionMatches(rule *config.PeerRule, rec *inbox.Record) bool {
+	for _, m := range rec.Mentions {
+		if rule.MentionOpenID != "" && m.OpenID != "" && m.OpenID == rule.MentionOpenID {
+			return true
+		}
+		if rule.MentionName != "" && m.Name == rule.MentionName && (rule.MentionOpenID == "" || m.OpenID == "") {
+			return true
+		}
+	}
+	return false
+}
+
 func PeerRuleMatch(cfg *config.Config, rec *inbox.Record) *config.PeerRule {
 	if cfg.Policy.AllowBots != "mentions" {
 		return nil
 	}
 	for i := range cfg.Bridge.PeerRules {
 		rule := &cfg.Bridge.PeerRules[i]
-		// Backfill normalization maps a peer's app_id to its open_id, but
-		// accept the raw app_id too so records built by any other path
-		// still match the same rule.
-		if (rec.OpenID != rule.OpenID && (rule.AppID == "" || rec.OpenID != rule.AppID)) || rec.ChatID != rule.ChatID {
+		if !peerSenderMatches(rule, rec) || rec.ChatID != rule.ChatID {
 			continue
 		}
-		for _, m := range rec.Mentions {
-			if rule.MentionOpenID != "" && m.OpenID != "" && m.OpenID == rule.MentionOpenID {
-				return rule
-			}
-			if rule.MentionName != "" && m.Name == rule.MentionName && (rule.MentionOpenID == "" || m.OpenID == "") {
-				return rule
-			}
+		if peerMentionMatches(rule, rec) {
+			return rule
 		}
 	}
 	return nil
+}
+
+// NonPeerBotReason explains, for ignore logs, why a bot message was not
+// accepted as a peer task. Before 2026-12-27 every case logged the same
+// bare "non-peer bot" with no sender, which made a newly added bot whose
+// sender open_id differed from its mention open_id indistinguishable
+// from a stranger bot or a peer that simply did not @ self.
+func NonPeerBotReason(cfg *config.Config, rec *inbox.Record) string {
+	if cfg.Policy.AllowBots != "mentions" {
+		return "non-peer bot: allow_bots=" + cfg.Policy.AllowBots
+	}
+	senderKnown := false
+	for i := range cfg.Bridge.PeerRules {
+		rule := &cfg.Bridge.PeerRules[i]
+		if !peerSenderMatches(rule, rec) {
+			continue
+		}
+		senderKnown = true
+		if rec.ChatID != rule.ChatID {
+			return "non-peer bot: peer " + rule.Name + " in unregistered chat"
+		}
+		if !peerMentionMatches(rule, rec) {
+			return "non-peer bot: peer " + rule.Name + " did not mention self"
+		}
+	}
+	if senderKnown {
+		return "non-peer bot: peer sender matched but rule incomplete"
+	}
+	return "non-peer bot: sender not in peer_rules"
+}
+
+// HasPeerRulesForChat reports whether any peer rule covers this chat
+// (used to decide whether an unknown bot sender is worth resolving via
+// the get-message API before ignoring it).
+func HasPeerRulesForChat(cfg *config.Config, chatID string) bool {
+	if cfg.Policy.AllowBots != "mentions" {
+		return false
+	}
+	for _, rule := range cfg.Bridge.PeerRules {
+		if rule.ChatID == chatID && rule.AppID != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Evaluator) Evaluate(rec *inbox.Record) Decision {
@@ -157,7 +221,7 @@ func (e *Evaluator) Evaluate(rec *inbox.Record) Decision {
 	}
 	if IsBotSender(rec.SenderType) {
 		e.applyStreak(rec, &dec)
-		dec.Reason = "non-peer bot"
+		dec.Reason = NonPeerBotReason(e.cfg, rec)
 		return dec
 	}
 	if e.cfg.IsOwner(rec.OpenID) {

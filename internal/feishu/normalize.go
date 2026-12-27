@@ -1,6 +1,8 @@
 package feishu
 
 import (
+	"strings"
+
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 
 	"github.com/BerBai/feishu-bridge-go/internal/inbox"
@@ -40,8 +42,29 @@ func (c *Client) NormalizeEvent(event *larkim.P2MessageReceiveV1) *NormalizedMes
 	}
 	if event.Event.Sender != nil {
 		rec.SenderType = normalizeSenderType(deref(event.Event.Sender.SenderType))
-		if event.Event.Sender.SenderId != nil {
-			rec.OpenID = deref(event.Event.Sender.SenderId.OpenId)
+		if sid := event.Event.Sender.SenderId; sid != nil {
+			rec.OpenID = deref(sid.OpenId)
+			// Bot senders may arrive with an app_id (cli_...) in one of
+			// the id slots, or with open_id empty. Capture whatever
+			// stable identifier is present so peer matching and ignore
+			// logs have something to work with instead of a blank.
+			for _, cand := range []string{deref(sid.OpenId), deref(sid.UserId), deref(sid.UnionId)} {
+				if strings.HasPrefix(cand, "cli_") {
+					rec.SenderAppID = cand
+					break
+				}
+			}
+			if rec.OpenID == "" {
+				rec.OpenID = deref(sid.UserId)
+			}
+			if rec.OpenID == "" {
+				rec.OpenID = deref(sid.UnionId)
+			}
+			if rec.SenderAppID != "" {
+				if openID := c.peerOpenIDByAppID(rec.SenderAppID, rec.ChatID); openID != "" {
+					rec.OpenID = openID
+				}
+			}
 		}
 	}
 	for _, m := range msg.Mentions {
@@ -122,9 +145,13 @@ func (c *Client) NormalizeHistory(item *larkim.Message, chatID, chatType string)
 	if rec.ChatID == "" {
 		rec.ChatID = chatID
 	}
+	rec.CreateTime = deref(item.CreateTime)
 	if item.Sender != nil {
 		rec.OpenID = c.senderOpenID(item.Sender, rec.ChatID)
 		rec.SenderType = normalizeSenderType(deref(item.Sender.SenderType))
+		if deref(item.Sender.IdType) == "app_id" || strings.HasPrefix(deref(item.Sender.Id), "cli_") {
+			rec.SenderAppID = deref(item.Sender.Id)
+		}
 	}
 	for _, m := range item.Mentions {
 		if m == nil {

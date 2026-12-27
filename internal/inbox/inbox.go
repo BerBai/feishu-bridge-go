@@ -95,7 +95,15 @@ type Record struct {
 	Source      string       `json:"source,omitempty"`
 	PeerName    string       `json:"peer_name,omitempty"`
 	SenderType  string       `json:"sender_type,omitempty"`
-	ImageKeys   []string     `json:"image_keys,omitempty"`
+	// SenderAppID is the sending bot's app_id (cli_...) when known from
+	// the history/get-message API. Realtime events only carry an open_id
+	// whose perspective may not match peer_rules (mention perspective),
+	// so app_id is the stable cross-check for peer identity.
+	SenderAppID string `json:"sender_app_id,omitempty"`
+	// CreateTime is the Feishu-side message creation time (ms epoch
+	// string) when the history API provides it; realtime events omit it.
+	CreateTime string   `json:"create_time,omitempty"`
+	ImageKeys  []string `json:"image_keys,omitempty"`
 
 	Kind          string      `json:"kind,omitempty"`
 	Features      *Features   `json:"features,omitempty"`
@@ -113,7 +121,8 @@ var knownFields = map[string]bool{
 	"file_name": true, "attachments": true, "received_at": true, "status": true,
 	"reply": true, "reaction_id": true, "parent_id": true, "raw_content": true,
 	"mentions": true, "source": true, "peer_name": true, "sender_type": true,
-	"image_keys": true, "kind": true, "features": true, "card_action": true,
+	"image_keys": true, "sender_app_id": true, "create_time": true,
+	"kind": true, "features": true, "card_action": true,
 	"reaction": true, "batch_id": true, "ignored_reason": true,
 }
 

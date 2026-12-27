@@ -1,6 +1,7 @@
 package feishu
 
 import (
+	"strings"
 	"testing"
 
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
@@ -65,7 +66,7 @@ func TestNormalizeHistoryNonPeerBotStillIgnored(t *testing.T) {
 		t.Fatalf("OpenID = %q, want unmapped app_id preserved", rec.OpenID)
 	}
 	dec := policy.New(c.cfg, nil, nil).Evaluate(rec)
-	if dec.Accept || dec.Reason != "non-peer bot" {
+	if dec.Accept || !strings.HasPrefix(dec.Reason, "non-peer bot") {
 		t.Fatalf("non-peer bot should stay ignored: %+v", dec)
 	}
 }
@@ -122,5 +123,47 @@ func TestNormalizeEventPeerBotOpenIDUnchanged(t *testing.T) {
 	dec := policy.New(c.cfg, nil, nil).Evaluate(rec)
 	if !dec.Accept || dec.Source != "peer_bot" {
 		t.Fatalf("realtime peer message should still be accepted: %+v", dec)
+	}
+}
+
+func TestNormalizeHistoryCarriesSenderAppIDAndCreateTime(t *testing.T) {
+	c := normalizeTestClient()
+	item := historyBotMessage("cli_peer_fake", "oc_group_fake")
+	item.CreateTime = strptr("1798378909000")
+	rec := c.NormalizeHistory(item, "oc_group_fake", "group")
+	if rec.SenderAppID != "cli_peer_fake" {
+		t.Fatalf("SenderAppID = %q", rec.SenderAppID)
+	}
+	if rec.CreateTime != "1798378909000" {
+		t.Fatalf("CreateTime = %q", rec.CreateTime)
+	}
+}
+
+// Realtime bot event with app_id in the user_id slot and no open_id:
+// capture it as sender_app_id and map to the registered peer open_id.
+func TestNormalizeEventBotAppIDInUserIDSlot(t *testing.T) {
+	c := normalizeTestClient()
+	event := &larkim.P2MessageReceiveV1{Event: &larkim.P2MessageReceiveV1Data{
+		Sender: &larkim.EventSender{
+			SenderType: strptr("app"),
+			SenderId:   &larkim.UserId{UserId: strptr("cli_peer_fake")},
+		},
+		Message: &larkim.EventMessage{
+			MessageId: strptr("om_event_fake2"), ChatId: strptr("oc_group_fake"),
+			ChatType: strptr("group"), MessageType: strptr("text"),
+			Content: strptr(`{"text":"@_user_1 小满，收到"}`),
+			Mentions: []*larkim.MentionEvent{{
+				Key: strptr("@_user_1"), Name: strptr("小满"),
+				Id: &larkim.UserId{OpenId: strptr("ou_self_fake")},
+			}},
+		},
+	}}
+	rec := c.NormalizeEvent(event)
+	if rec.SenderAppID != "cli_peer_fake" || rec.OpenID != "ou_peer_fake" {
+		t.Fatalf("rec = %+v, want app_id captured and mapped", rec)
+	}
+	dec := policy.New(c.cfg, nil, nil).Evaluate(rec)
+	if !dec.Accept || dec.Source != "peer_bot" {
+		t.Fatalf("should be accepted as peer: %+v", dec)
 	}
 }

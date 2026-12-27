@@ -12,6 +12,7 @@ bridge:
   # app_id 是对方 Bot 的应用 ID：历史补拉接口只给 app_id、不给 open_id，
   # 不填 app_id 则断线补拉回来的 peer 消息会被判 non-peer bot 忽略。
   peer_rules: []
+  # backfill_interval_seconds: 60  # 连接期间定时历史补拉间隔（秒），默认 60，0 关闭；缺 group_msg 的会话自动退避到 10 分钟
 policy:
   group_policy: allowlist
   allow_bots: mentions
@@ -26,10 +27,10 @@ stream:
   min_interval_ms: 1000
   max_updates: 200
   # 轮次进展与卡死判定（worker 用 bridge progress / heartbeat 上报）
-  warn_after_seconds: 300       # 5 分钟无进展进预警
-  stuck_after_seconds: 600      # 10 分钟判卡死
-  heartbeat_stale_seconds: 120  # 心跳超过 2 分钟视为无响应
-  stuck_heartbeat_seconds: 300  # 卡死还要求心跳超过 5 分钟
+  warn_after_seconds: 600       # 10 分钟无进展进预警（卡片提示，不打扰）
+  stuck_after_seconds: 1200     # 20 分钟判卡死
+  heartbeat_stale_seconds: 180  # 心跳超过 3 分钟视为无响应
+  stuck_heartbeat_seconds: 600  # 卡死还要求心跳超过 10 分钟
   watch_interval_seconds: 15
   stuck_alert_chat: ""          # 空 = allow_open_ids 第一人的私聊
 dedup:

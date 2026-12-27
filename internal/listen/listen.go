@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -41,6 +42,49 @@ type Health struct {
 	NotConnectedSince float64  `json:"not_connected_since,omitempty"`
 	ExitReason        string   `json:"exit_reason,omitempty"`
 	BackfillDegraded  []string `json:"backfill_degraded,omitempty"`
+	// Version / BuildRevision / StartedAt / BinaryMTime identify the
+	// running listen build so doctor and the watchdog can spot version
+	// drift (disk binary rebuilt or pulled, running process still old —
+	// observed on several bots 2026-12-27, invisible before this).
+	Version       string  `json:"version,omitempty"`
+	BuildRevision string  `json:"build_revision,omitempty"`
+	StartedAt     float64 `json:"started_at,omitempty"`
+	BinaryMTime   float64 `json:"binary_mtime,omitempty"`
+	// LastBackfillAt is the last completed history backfill (unix
+	// seconds), periodic or on reconnect.
+	LastBackfillAt float64 `json:"last_backfill_at,omitempty"`
+}
+
+// BuildRevision returns the VCS revision stamped into the binary by
+// `go build` (empty for builds without VCS info).
+func BuildRevision() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	for _, kv := range info.Settings {
+		if kv.Key == "vcs.revision" {
+			rev := kv.Value
+			if len(rev) > 12 {
+				rev = rev[:12]
+			}
+			return rev
+		}
+	}
+	return ""
+}
+
+// BinaryMTime returns the running executable's mtime (unix seconds).
+func BinaryMTime() float64 {
+	exe, err := os.Executable()
+	if err != nil {
+		return 0
+	}
+	info, err := os.Stat(exe)
+	if err != nil {
+		return 0
+	}
+	return float64(info.ModTime().UnixNano()) / 1e9
 }
 
 type batchWindow struct {
@@ -82,6 +126,12 @@ type Runner struct {
 	parentCache       map[string]parentResult
 	targetSelfCache   map[string]bool
 	msgLocks          sync.Map
+	// Version is the bridge release version, set by main before Run.
+	Version string
+	// degradedSince tracks when each chat entered backfill-degraded
+	// state so periodic backfill can back off (10m) and log throttling
+	// instead of spamming the log and API quota every interval.
+	degradedSince map[string]time.Time
 }
 
 func NewRunner(cfg *config.Config, client *feishu.Client, inboxStore *inbox.Store, outboxStore *outbox.Store, dedupIndex *dedup.Index, streams *streamstate.Store) (*Runner, error) {
@@ -93,7 +143,8 @@ func NewRunner(cfg *config.Config, client *feishu.Client, inboxStore *inbox.Stor
 		cfg: cfg, client: client, inbox: inboxStore, outbox: outboxStore, dedup: dedupIndex, streams: streams,
 		Logf: func(string, ...any) {}, knownChats: inboxStore.KnownChatTypes(),
 		batches: map[string]*batchWindow{}, parentCache: map[string]parentResult{}, targetSelfCache: map[string]bool{},
-		health: Health{PID: os.Getpid(), WSState: "starting"},
+		degradedSince: map[string]time.Time{},
+		health:        Health{PID: os.Getpid(), WSState: "starting", BuildRevision: BuildRevision(), StartedAt: nowFloat(), BinaryMTime: BinaryMTime()},
 	}
 	if client != nil {
 		r.wsLastRead = client.WSLastReadAt
@@ -133,6 +184,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	defer cancel()
 	go r.sender.Loop(runCtx)
 	go r.healthLoop(runCtx)
+	go r.periodicBackfillLoop(runCtx)
 	go r.streamWatchLoop(runCtx)
 	go r.workerLoop(runCtx)
 
@@ -354,6 +406,9 @@ func (r *Runner) writeHealth() {
 	r.mu.Lock()
 	h := r.health
 	h.PID = os.Getpid()
+	if h.Version == "" {
+		h.Version = r.Version
+	}
 	h.UpdatedAt = nowFloat()
 	// LastFrameAt 取事件触达与物理连接入站读的较新者：pong 流量不触发事件，
 	// 只看事件会让安静时段的 last_frame_at 长时间停滞、无法判活。
@@ -448,6 +503,33 @@ func (r *Runner) cacheParent(parentID, author string, resolved bool) {
 	r.parentCache[parentID] = parentResult{author: author, resolved: resolved}
 }
 
+// periodicBackfillLoop runs history backfill on a cadence while
+// connected. Realtime delivery occasionally drops peer messages even on
+// a healthy connection (2026-12-27: a peer's messages only surfaced via
+// backfill), so waiting for the next reconnect can lose them for hours.
+// Interval from bridge.backfill_interval_seconds (default 60, 0 off).
+func (r *Runner) periodicBackfillLoop(ctx context.Context) {
+	interval := r.cfg.Bridge.BackfillInterval()
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(time.Duration(interval) * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.mu.Lock()
+			connected := r.health.WSState == "connected"
+			r.mu.Unlock()
+			if connected {
+				r.backfill(ctx)
+			}
+		}
+	}
+}
+
 func (r *Runner) backfill(ctx context.Context) {
 	if !r.backfilling.CompareAndSwap(false, true) {
 		return
@@ -457,6 +539,13 @@ func (r *Runner) backfill(ctx context.Context) {
 	chats := make(map[string]string, len(r.knownChats))
 	for k, v := range r.knownChats {
 		chats[k] = v
+	}
+	if r.degradedSince == nil {
+		r.degradedSince = map[string]time.Time{}
+	}
+	degradedSince := make(map[string]time.Time, len(r.degradedSince))
+	for k, v := range r.degradedSince {
+		degradedSince[k] = v
 	}
 	r.mu.Unlock()
 	if len(chats) == 0 {
@@ -469,16 +558,34 @@ func (r *Runner) backfill(ctx context.Context) {
 	sort.Strings(ids)
 	var degraded []string
 	for _, chatID := range ids {
+		// A chat missing im:message.group_msg stays degraded until an
+		// admin publishes the scope; retrying it every minute only
+		// burns API quota and spams the log. Back off to 10 minutes,
+		// still often enough to notice the scope being granted.
+		if since, ok := degradedSince[chatID]; ok && time.Since(since) < 10*time.Minute {
+			degraded = append(degraded, chatID)
+			continue
+		}
 		listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		msgs, err := r.client.ListRecentMessages(listCtx, chatID, chats[chatID], 50)
 		cancel()
 		if err != nil {
-			r.logf("历史补拉 %s 失败，已跳过: %s", chatID, feishu.Sanitize(err.Error()))
 			if feishu.ErrorCode(err) == 230027 {
 				degraded = append(degraded, chatID)
+				if _, known := degradedSince[chatID]; !known {
+					r.logf("历史补拉 %s 降级（缺 im:message.group_msg，需管理员开通发布）: %s", chatID, feishu.Sanitize(err.Error()))
+				}
+				r.mu.Lock()
+				r.degradedSince[chatID] = time.Now()
+				r.mu.Unlock()
+			} else {
+				r.logf("历史补拉 %s 失败，已跳过: %s", chatID, feishu.Sanitize(err.Error()))
 			}
 			continue
 		}
+		r.mu.Lock()
+		delete(r.degradedSince, chatID)
+		r.mu.Unlock()
 		added := 0
 		for _, msg := range msgs {
 			r.assignBatch(msg)
@@ -487,13 +594,57 @@ func (r *Runner) backfill(ctx context.Context) {
 			}
 		}
 		if added > 0 {
-			r.logf("历史补拉 %s: 找回 %d 条断线期间的消息", chatID, added)
+			r.logf("历史补拉 %s: 找回 %d 条漏收消息", chatID, added)
 		}
 	}
 	r.mu.Lock()
 	r.health.BackfillDegraded = degraded
+	r.health.LastBackfillAt = nowFloat()
 	r.mu.Unlock()
 	r.writeHealth()
+}
+
+// rescueUnknownPeer resolves an unknown bot sender that @-mentioned
+// self in a peer chat via the get-message API, whose sender is the
+// stable app_id. A newly added bot registered from mention-perspective
+// open_ids can have a different realtime sender open_id, so its real @
+// was dropped as "non-peer bot" (阿仁/十一, 2026-12-27) even though
+// peer_rules already held its app_id. Returns true when identity was
+// resolved to a registered peer and the record updated in place.
+func (r *Runner) rescueUnknownPeer(ctx context.Context, rec *inbox.Record) bool {
+	if r.client == nil || !policy.IsBotSender(rec.SenderType) {
+		return false
+	}
+	mentionsSelf := false
+	for _, m := range rec.Mentions {
+		if (r.cfg.Bridge.SelfOpenID != "" && m.OpenID == r.cfg.Bridge.SelfOpenID) ||
+			(r.cfg.Bridge.SelfName != "" && m.Name == r.cfg.Bridge.SelfName) {
+			mentionsSelf = true
+			break
+		}
+	}
+	if !mentionsSelf || !policy.HasPeerRulesForChat(r.cfg, rec.ChatID) {
+		return false
+	}
+	if policy.PeerRuleMatch(r.cfg, rec) != nil {
+		return false // already a known peer; nothing to rescue
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	fetched, err := r.client.GetMessage(fetchCtx, rec.MessageID)
+	cancel()
+	if err != nil {
+		r.logf("未知 Bot sender 救援回查失败 %s sender=%s: %s", rec.MessageID, rec.OpenID, feishu.Sanitize(err.Error()))
+		return false
+	}
+	if fetched.SenderAppID == "" {
+		return false
+	}
+	rec.SenderAppID = fetched.SenderAppID
+	if rule := policy.PeerRuleMatch(r.cfg, rec); rule != nil {
+		r.logf("未知 Bot sender 已按 app_id 识别为 peer %s（sender=%s app_id=%s），入箱", rule.Name, rec.OpenID, rec.SenderAppID)
+		return true
+	}
+	return false
 }
 
 func (r *Runner) processMessage(ctx context.Context, rec *inbox.Record) bool {
@@ -507,9 +658,13 @@ func (r *Runner) processMessage(ctx context.Context, rec *inbox.Record) bool {
 	if r.inbox.Exists(rec.MessageID) {
 		return false
 	}
+	// Rescue before Evaluate so circuit-breaker streaks count the
+	// message once, under its resolved peer identity.
+	r.rescueUnknownPeer(ctx, rec)
 	dec := r.policy.Evaluate(rec)
 	if !dec.Accept {
-		r.logf("忽略消息 %s: %s", rec.MessageID, dec.Reason)
+		r.logf("忽略消息 %s: %s sender=%s sender_type=%s sender_app_id=%s chat=%s mentions_self=%v",
+			rec.MessageID, dec.Reason, rec.OpenID, rec.SenderType, rec.SenderAppID, rec.ChatID, dec.Features.MentionsSelf)
 		return false
 	}
 	if !feishu.SupportedMsgTypes[rec.MsgType] {

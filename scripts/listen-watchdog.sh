@@ -11,22 +11,28 @@
 #      超 720 秒未更新 → 假 connected，杀进程待重拉（listen 自身 600 秒帧静默
 #      自退是第一道，这里兜底）。2026-12-18 凌晨教训：只看 ws_state 与日志
 #      静默会误判断线，必须有独立于 SDK 回调的帧时刻判据。
+#   5. 版本漂移：磁盘 bin/bridge 的 mtime 新于 health.binary_mtime（运行版
+#      构建时刻）超 2 秒 → 杀 listen 待重拉，让 pull/重建后的新版真正生效
+#      （2026-12-27 多家运行版旧于磁盘版、新登记不生效且 doctor 看不出）。
+#      health 无 binary_mtime（旧版）时不判，避免误杀；旧版升级到带此字段
+#      的版本需手动重拉一次，之后自动。路径可用环境变量覆盖。
 set -u
-HEALTH="$HOME/workspace/muse-feishu-bridge/data/health.json"
-LOG="$HOME/workspace/muse-feishu-bridge/data/listen-go.log"
+HEALTH="${BRIDGE_HEALTH:-$HOME/workspace/muse-feishu-bridge/data/health.json}"
+LOG="${BRIDGE_LOG:-$HOME/workspace/muse-feishu-bridge/data/listen-go.log}"
+BRIDGE_BIN="${BRIDGE_BIN:-$HOME/workspace/feishu-bridge-go/bin/bridge}"
 now=$(date +%s)
 
-pid=0; ws_state=""; upd=0; ncs=0; frame=0
+pid=0; ws_state=""; upd=0; ncs=0; frame=0; bin_mtime=0
 if [ -f "$HEALTH" ]; then
-  read -r pid ws_state upd ncs frame <<EOF
+  read -r pid ws_state upd ncs frame bin_mtime <<EOF
 $(python3 -c "
 import json
 try:
     h = json.load(open('$HEALTH'))
-    print(int(h.get('pid') or 0), h.get('ws_state') or '', int(h.get('updated_at') or 0), int(h.get('not_connected_since') or 0), int(h.get('last_frame_at') or 0))
+    print(int(h.get('pid') or 0), h.get('ws_state') or '', int(h.get('updated_at') or 0), int(h.get('not_connected_since') or 0), int(h.get('last_frame_at') or 0), int(h.get('binary_mtime') or 0))
 except Exception:
-    print(0, '', 0, 0, 0)
-" 2>/dev/null || echo "0  0 0 0")
+    print(0, '', 0, 0, 0, 0)
+" 2>/dev/null || echo "0  0 0 0 0")
 EOF
 fi
 fresh=0
@@ -52,6 +58,16 @@ kill_listen() {
   fi
   return 1
 }
+
+if [ "$fresh" = 1 ] && [ "$bin_mtime" -gt 0 ] && [ -f "$BRIDGE_BIN" ]; then
+  disk_mtime=$(stat -c %Y "$BRIDGE_BIN" 2>/dev/null || echo 0)
+  if [ "$disk_mtime" -gt $((bin_mtime + 2)) ]; then
+    if kill_listen; then
+      echo "$(date '+%F %T') watchdog: 磁盘二进制新于运行版（disk=$disk_mtime running=$bin_mtime），杀 listen(pid=$pid) 待重拉新版" >>"$LOG"
+      exit 0
+    fi
+  fi
+fi
 
 if [ "$fresh" = 1 ] && [ "$ws_state" = "connected" ]; then
   # 假 connected 兜底：入站字节（pong/事件）超 720 秒未更新说明连接已死但
