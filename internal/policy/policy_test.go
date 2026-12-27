@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/BerBai/feishu-bridge-go/internal/config"
 	"github.com/BerBai/feishu-bridge-go/internal/inbox"
@@ -560,20 +561,20 @@ func TestStreakStorePersistenceAndCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s1.Observe(groupID, true, false); got != 1 {
+	if got := s1.Observe(groupID, "ou_bot_a", true, false, time.Now()).Streak; got != 1 {
 		t.Errorf("Observe = %d", got)
 	}
-	if got := s1.Observe("", true, false); got != 0 {
+	if got := s1.Observe("", "ou_bot_a", true, false, time.Now()).Streak; got != 0 {
 		t.Errorf("Observe empty chat = %d", got)
 	}
 	s2, err := OpenStreakStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s2.Observe(groupID, true, false); got != 2 {
+	if got := s2.Observe(groupID, "ou_bot_a", true, false, time.Now()).Streak; got != 2 {
 		t.Errorf("reopened Observe = %d, want 2 (persisted)", got)
 	}
-	if got := s2.Observe(groupID, false, true); got != 0 {
+	if got := s2.Observe(groupID, ownerID, false, true, time.Now()).Streak; got != 0 {
 		t.Errorf("owner Observe = %d, want reset", got)
 	}
 	// Corrupt state file: Open tolerates it and starts fresh.
@@ -584,7 +585,7 @@ func TestStreakStorePersistenceAndCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s3.Observe(groupID, true, false); got != 1 {
+	if got := s3.Observe(groupID, "ou_bot_a", true, false, time.Now()).Streak; got != 1 {
 		t.Errorf("corrupt-state Observe = %d, want 1", got)
 	}
 }
@@ -596,6 +597,69 @@ func TestEvaluatorWithoutStreakStore(t *testing.T) {
 	dec := ev.Evaluate(rec)
 	if dec.Features.BotStreak != 0 || dec.Features.CircuitBreaker {
 		t.Errorf("nil streak store should leave streak zero: %+v", dec.Features)
+	}
+}
+
+// Dual floor: the loop signal trips when bot messages exceed distinct
+// participating bots, long before the owned-task hard cap.
+func TestCircuitLoopParticipants(t *testing.T) {
+	streaks, err := OpenStreakStore(filepath.Join(t.TempDir(), "policy_state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := New(testCfg(), nil, streaks)
+	bot := func(id string) *inbox.Record {
+		r := groupRec(id)
+		r.SenderType = "app"
+		return r
+	}
+	// Two bots, one message each: streak 2, participants 2, no loop yet.
+	ev.Evaluate(bot("ou_bot_a"))
+	d := ev.Evaluate(bot("ou_bot_b"))
+	if d.Features.BotStreak != 2 || d.Features.BotParticipants != 2 || d.Features.CircuitLoop || d.Features.CircuitBreaker {
+		t.Errorf("two bots once each = %+v, want streak2 participants2 no flags", d.Features)
+	}
+	// Third bot message (a repeat sender): streak 3 > participants 2 -> loop.
+	d = ev.Evaluate(bot("ou_bot_a"))
+	if d.Features.BotStreak != 3 || d.Features.BotParticipants != 2 || !d.Features.CircuitLoop || d.Features.CircuitBreaker {
+		t.Errorf("ping-pong third = %+v, want loop only", d.Features)
+	}
+	// Owner speaking resets streak and participants and stamps attention.
+	d = ev.Evaluate(groupRec(ownerID))
+	if d.Features.BotStreak != 0 || d.Features.BotParticipants != 0 || d.Features.CircuitLoop || !d.Features.OwnerAttention {
+		t.Errorf("owner reset = %+v", d.Features)
+	}
+	// Owner reaction resets the same way.
+	ev.Evaluate(bot("ou_bot_a"))
+	ev.Evaluate(bot("ou_bot_a"))
+	ev.NoteOwnerReaction(groupID)
+	d = ev.Evaluate(bot("ou_bot_a"))
+	if d.Features.BotStreak != 1 || d.Features.BotParticipants != 1 || d.Features.CircuitLoop || !d.Features.OwnerAttention {
+		t.Errorf("after reaction reset = %+v, want streak1 participants1 attention", d.Features)
+	}
+}
+
+func TestStreakStoreLegacyMigrationAndAttentionWindow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy_state.json")
+	if err := os.WriteFile(path, []byte(`{"oc_group_fake":7}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenStreakStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if snap := s.Observe(groupID, "ou_bot_a", true, false, now); snap.Streak != 8 || snap.Participants != 1 {
+		t.Errorf("legacy migrated snap = %+v, want streak8 participants1", snap)
+	}
+	// Attention expires after the window.
+	s.Reset(groupID, now.Add(-OwnerAttentionWindow-time.Minute))
+	if snap := s.Observe(groupID, "ou_bot_a", true, false, now); snap.OwnerAttention {
+		t.Errorf("stale attention = %+v, want expired", snap)
+	}
+	s.Reset(groupID, now.Add(-time.Minute))
+	if snap := s.Observe(groupID, "ou_bot_a", true, false, now); !snap.OwnerAttention {
+		t.Errorf("fresh attention = %+v, want present", snap)
 	}
 }
 

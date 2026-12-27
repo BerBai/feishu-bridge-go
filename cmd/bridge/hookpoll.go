@@ -89,7 +89,7 @@ func cmdHookPoll(configPath string, args []string) int {
 		emitHook(*format, hookResult{Decision: "silent", Reason: "无新消息", Payload: map[string]any{}})
 		return 0
 	}
-	toWake, batchIDs, circuit, immature := selectWakeRecords(cfg, records, seen, now, int64(*staleSecs))
+	toWake, batchIDs, circuit, circuitLoop, immature := selectWakeRecords(cfg, records, seen, now, int64(*staleSecs))
 	if len(toWake) == 0 {
 		reason := "新消息都已唤起过处理"
 		if immature {
@@ -117,6 +117,9 @@ func cmdHookPoll(configPath string, args []string) int {
 	}
 	if circuit {
 		payload["circuit_breaker"] = true
+	}
+	if circuitLoop {
+		payload["circuit_loop"] = true
 	}
 	emitHook(*format, hookResult{Decision: "wake", Reason: fmt.Sprintf("飞书收到 %d 条新消息", len(ids)), Payload: payload})
 	return 0
@@ -192,7 +195,7 @@ func saveSeen(path string, seen map[string]int64) error {
 	return os.Rename(tmp, path)
 }
 
-func selectWakeRecords(cfg *config.Config, records []*inbox.Record, seen map[string]int64, now, staleSecs int64) ([]*inbox.Record, []string, bool, bool) {
+func selectWakeRecords(cfg *config.Config, records []*inbox.Record, seen map[string]int64, now, staleSecs int64) ([]*inbox.Record, []string, bool, bool, bool) {
 	type group struct {
 		id      string
 		records []*inbox.Record
@@ -226,6 +229,7 @@ func selectWakeRecords(cfg *config.Config, records []*inbox.Record, seen map[str
 	var out []*inbox.Record
 	batchSet := map[string]bool{}
 	circuit := false
+	circuitLoop := false
 	immature := false
 	for _, g := range groups {
 		mature := true
@@ -246,6 +250,9 @@ func selectWakeRecords(cfg *config.Config, records []*inbox.Record, seen map[str
 				if rec.Features != nil && rec.Features.CircuitBreaker {
 					circuit = true
 				}
+				if rec.Features != nil && rec.Features.CircuitLoop {
+					circuitLoop = true
+				}
 			}
 		}
 	}
@@ -255,7 +262,7 @@ func selectWakeRecords(cfg *config.Config, records []*inbox.Record, seen map[str
 		batchIDs = append(batchIDs, id)
 	}
 	sort.Strings(batchIDs)
-	return out, batchIDs, circuit, immature
+	return out, batchIDs, circuit, circuitLoop, immature
 }
 
 func ensureGetReactions(cfg *config.Config, inboxStore *inbox.Store, records []*inbox.Record) {

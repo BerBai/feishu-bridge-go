@@ -745,6 +745,12 @@ func (r *Runner) processReaction(ctx context.Context, messageID *string, reactio
 		status = "done"
 		ignored = "non-owner reaction"
 	}
+	if isOwner {
+		// Owner reacting counts as attention: reset the bot circuit-breaker
+		// counters for this chat, same as the owner speaking (rule 18 dual
+		// floor, 2026-12-27).
+		r.policy.NoteOwnerReaction(chatID)
+	}
 	rec := &inbox.Record{
 		MessageID: synthetic, ChatID: chatID, ChatType: "group", OpenID: operator,
 		MsgType: "reaction", Kind: "reaction", Text: fmt.Sprintf("[reaction] %s on %s", emoji, target),

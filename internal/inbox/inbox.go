@@ -37,7 +37,19 @@ type Features struct {
 	AutoGet           bool     `json:"auto_get"`
 	DesignatedReason  string   `json:"designated_reason,omitempty"`
 	BotStreak         int      `json:"bot_streak,omitempty"`
-	CircuitBreaker    bool     `json:"circuit_breaker,omitempty"`
+	// BotParticipants is the number of distinct bot senders since the
+	// owner's last attention (message or reaction) in this chat.
+	BotParticipants int `json:"bot_participants,omitempty"`
+	// CircuitBreaker is the owned-task hard floor: bot messages since the
+	// owner's last attention reached the cap (20, see policy).
+	CircuitBreaker bool `json:"circuit_breaker,omitempty"`
+	// CircuitLoop is the unowned-discussion floor ("套圈"): bot messages
+	// since the owner's last attention exceed the distinct participating
+	// bots, i.e. bots are already talking to each other in a circle.
+	CircuitLoop bool `json:"circuit_loop,omitempty"`
+	// OwnerAttention is true when the owner spoke or reacted in this chat
+	// within the attention window (10 minutes, see policy).
+	OwnerAttention bool `json:"owner_attention,omitempty"`
 }
 
 type CardAction struct {

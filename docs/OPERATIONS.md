@@ -11,7 +11,7 @@ All runtime files live in the configured data directory (the inbox file's direct
 - `health.json` — listen heartbeat, written every 10 seconds.
 - `token_cache.json` — tenant token cache, mode `0600`.
 - `streams.json` — streaming card state.
-- `policy_state.json` — per-chat bot streak counters.
+- `policy_state.json` — per-chat bot streak state for the dual-floor circuit breaker (rule 18): streak count, distinct participating bots, last owner attention time (owner message or reaction resets; legacy `map[chat]int` files migrate on load).
 - `api_usage.json` — local monthly API call estimate shown by `doctor`.
 - `listen.lock` — single-instance lock shared with the Python bridge semantics.
 

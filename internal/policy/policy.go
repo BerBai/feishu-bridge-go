@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/BerBai/feishu-bridge-go/internal/config"
 	"github.com/BerBai/feishu-bridge-go/internal/filelock"
@@ -22,12 +24,27 @@ type Decision struct {
 	Reason   string
 }
 
-// CircuitBreakerThreshold is the number of bot messages in a chat since the
-// owner's last message at which the circuit-breaker flag trips (relaxed
-// 3 -> 10 on 2026-12-23 per Jason: with four bots in the group, one round
-// of sync confirmations already exceeded 3). The flag is advisory; the
-// worker decides, and pure-ack loops should close well before this.
-const CircuitBreakerThreshold = 10
+// Dual-floor circuit breaker (Jason approved option A on 2026-12-27,
+// adapted from Alma/Cumora multi-bot rooms; replaces the fixed 10 from
+// 2026-12-23, which broke as the bot count grew):
+//
+//   - Owned task (owner-assigned work or a coordinator running it): hard
+//     cap CircuitBreakerThreshold bot messages since the owner's last
+//     attention. The cap does not scale with bot count.
+//   - Unowned discussion: the "loop" floor trips as soon as bot messages
+//     since the owner's last attention exceed the distinct participating
+//     bots (套圈) — two bots ping-ponging trip at 3, six bots get 6.
+//
+// Owner attention is speaking OR reacting; both reset the counters, and
+// attention within OwnerAttentionWindow marks the owner as present.
+// Both flags are advisory signals; the worker decides which floor applies
+// (it knows whether a task is owned) and pure-ack loops should close well
+// before either floor.
+const CircuitBreakerThreshold = 20
+
+// OwnerAttentionWindow is how long after the owner last spoke or reacted
+// in a chat they still count as present.
+const OwnerAttentionWindow = 10 * time.Minute
 
 type Evaluator struct {
 	cfg           *config.Config
@@ -197,9 +214,22 @@ func (e *Evaluator) applyStreak(rec *inbox.Record, dec *Decision) {
 	if e.streaks == nil {
 		return
 	}
-	streak := e.streaks.Observe(rec.ChatID, IsBotSender(rec.SenderType), dec.Source == "owner")
-	dec.Features.BotStreak = streak
-	dec.Features.CircuitBreaker = streak >= CircuitBreakerThreshold
+	snap := e.streaks.Observe(rec.ChatID, rec.OpenID, IsBotSender(rec.SenderType), dec.Source == "owner", time.Now())
+	dec.Features.BotStreak = snap.Streak
+	dec.Features.BotParticipants = snap.Participants
+	dec.Features.CircuitBreaker = snap.Streak >= CircuitBreakerThreshold
+	dec.Features.CircuitLoop = snap.Participants > 0 && snap.Streak > snap.Participants
+	dec.Features.OwnerAttention = snap.OwnerAttention
+}
+
+// NoteOwnerReaction records owner attention from a reaction (the owner
+// reacting counts as present and resets the bot counters, same as
+// speaking). Called by listen for owner reactions; no-op without a store.
+func (e *Evaluator) NoteOwnerReaction(chatID string) {
+	if e == nil || e.streaks == nil {
+		return
+	}
+	e.streaks.Reset(chatID, time.Now())
 }
 
 // DesignatedForStoredRecord re-evaluates the automatic Get gate for records
@@ -213,39 +243,119 @@ func DesignatedForStoredRecord(cfg *config.Config, rec *inbox.Record) bool {
 	return ev.Evaluate(rec).Features.AutoGet
 }
 
+// StreakSnapshot is the per-chat bot-activity state after an observation.
+type StreakSnapshot struct {
+	Streak         int
+	Participants   int
+	OwnerAttention bool
+}
+
+type chatStreak struct {
+	Streak       int      `json:"streak"`
+	Participants []string `json:"participants,omitempty"`
+	LastOwnerAt  float64  `json:"last_owner_at,omitempty"`
+}
+
 type StreakStore struct {
 	path string
 	mu   sync.Mutex
-	data map[string]int
+	data map[string]*chatStreak
 }
 
 func OpenStreakStore(path string) (*StreakStore, error) {
-	s := &StreakStore{path: path, data: map[string]int{}}
+	s := &StreakStore{path: path, data: map[string]*chatStreak{}}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
 	raw, err := os.ReadFile(path)
 	if err == nil {
-		_ = json.Unmarshal(raw, &s.data)
+		if json.Unmarshal(raw, &s.data) != nil || s.data == nil {
+			// Legacy format (pre-2026-12-27): map[chatID]streakCount.
+			legacy := map[string]int{}
+			s.data = map[string]*chatStreak{}
+			if json.Unmarshal(raw, &legacy) == nil {
+				for chatID, n := range legacy {
+					s.data[chatID] = &chatStreak{Streak: n}
+				}
+			}
+		}
+		for chatID, cs := range s.data {
+			if cs == nil {
+				s.data[chatID] = &chatStreak{}
+			}
+		}
 	}
 	return s, nil
 }
 
-func (s *StreakStore) Observe(chatID string, isBot, isOwner bool) int {
+func (s *StreakStore) stateLocked(chatID string) *chatStreak {
+	cs := s.data[chatID]
+	if cs == nil {
+		cs = &chatStreak{}
+		s.data[chatID] = cs
+	}
+	return cs
+}
+
+func snapshotOf(cs *chatStreak, now time.Time) StreakSnapshot {
+	snap := StreakSnapshot{Streak: cs.Streak, Participants: len(cs.Participants)}
+	if cs.LastOwnerAt > 0 {
+		age := now.Unix() - int64(cs.LastOwnerAt)
+		snap.OwnerAttention = age >= 0 && age <= int64(OwnerAttentionWindow/time.Second)
+	}
+	return snap
+}
+
+// Observe records one message: bot messages increment the streak and join
+// the participant set; an owner message resets both and stamps attention.
+func (s *StreakStore) Observe(chatID, senderID string, isBot, isOwner bool, now time.Time) StreakSnapshot {
 	if chatID == "" {
-		return 0
+		return StreakSnapshot{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	cs := s.stateLocked(chatID)
 	switch {
 	case isBot:
-		s.data[chatID]++
+		cs.Streak++
+		if senderID != "" {
+			found := false
+			for _, id := range cs.Participants {
+				if id == senderID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				cs.Participants = append(cs.Participants, senderID)
+				sort.Strings(cs.Participants)
+			}
+		}
 	case isOwner:
-		s.data[chatID] = 0
+		cs.Streak = 0
+		cs.Participants = nil
+		cs.LastOwnerAt = float64(now.Unix())
 	}
-	streak := s.data[chatID]
+	snap := snapshotOf(cs, now)
 	_ = s.saveLocked()
-	return streak
+	return snap
+}
+
+// Reset stamps owner attention without a message (owner reaction) and
+// clears the bot counters, same as an owner message.
+func (s *StreakStore) Reset(chatID string, now time.Time) StreakSnapshot {
+	if chatID == "" {
+		return StreakSnapshot{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cs := s.stateLocked(chatID)
+	cs.Streak = 0
+	cs.Participants = nil
+	cs.LastOwnerAt = float64(now.Unix())
+	snap := snapshotOf(cs, now)
+	_ = s.saveLocked()
+	return snap
 }
 
 func (s *StreakStore) saveLocked() error {
