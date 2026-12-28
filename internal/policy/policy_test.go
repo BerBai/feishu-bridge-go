@@ -569,20 +569,20 @@ func TestStreakStorePersistenceAndCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s1.Observe(groupID, "om_a", "ou_bot_a", true, false, time.Now()).Streak; got != 1 {
+	if got := s1.Observe(groupID, "om_a", "ou_bot_a", true, false, time.Time{}, time.Now()).Streak; got != 1 {
 		t.Errorf("Observe = %d", got)
 	}
-	if got := s1.Observe("", "om_a", "ou_bot_a", true, false, time.Now()).Streak; got != 0 {
+	if got := s1.Observe("", "om_a", "ou_bot_a", true, false, time.Time{}, time.Now()).Streak; got != 0 {
 		t.Errorf("Observe empty chat = %d", got)
 	}
 	s2, err := OpenStreakStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s2.Observe(groupID, "om_b", "ou_bot_a", true, false, time.Now()).Streak; got != 2 {
+	if got := s2.Observe(groupID, "om_b", "ou_bot_a", true, false, time.Time{}, time.Now()).Streak; got != 2 {
 		t.Errorf("reopened Observe = %d, want 2 (persisted)", got)
 	}
-	if got := s2.Observe(groupID, "om_c", ownerID, false, true, time.Now()).Streak; got != 0 {
+	if got := s2.Observe(groupID, "om_c", ownerID, false, true, time.Time{}, time.Now()).Streak; got != 0 {
 		t.Errorf("owner Observe = %d, want reset", got)
 	}
 	// Corrupt state file: Open tolerates it and starts fresh.
@@ -593,7 +593,7 @@ func TestStreakStorePersistenceAndCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s3.Observe(groupID, "om_d", "ou_bot_a", true, false, time.Now()).Streak; got != 1 {
+	if got := s3.Observe(groupID, "om_d", "ou_bot_a", true, false, time.Time{}, time.Now()).Streak; got != 1 {
 		t.Errorf("corrupt-state Observe = %d, want 1", got)
 	}
 }
@@ -657,16 +657,16 @@ func TestStreakStoreLegacyMigrationAndAttentionWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if snap := s.Observe(groupID, "om_e", "ou_bot_a", true, false, now); snap.Streak != 8 || snap.Participants != 1 {
+	if snap := s.Observe(groupID, "om_e", "ou_bot_a", true, false, time.Time{}, now); snap.Streak != 8 || snap.Participants != 1 {
 		t.Errorf("legacy migrated snap = %+v, want streak8 participants1", snap)
 	}
 	// Attention expires after the window.
 	s.Reset(groupID, now.Add(-OwnerAttentionWindow-time.Minute))
-	if snap := s.Observe(groupID, "om_f", "ou_bot_a", true, false, now); snap.OwnerAttention {
+	if snap := s.Observe(groupID, "om_f", "ou_bot_a", true, false, time.Time{}, now); snap.OwnerAttention {
 		t.Errorf("stale attention = %+v, want expired", snap)
 	}
 	s.Reset(groupID, now.Add(-time.Minute))
-	if snap := s.Observe(groupID, "om_g", "ou_bot_a", true, false, now); !snap.OwnerAttention {
+	if snap := s.Observe(groupID, "om_g", "ou_bot_a", true, false, time.Time{}, now); !snap.OwnerAttention {
 		t.Errorf("fresh attention = %+v, want present", snap)
 	}
 }
@@ -797,19 +797,59 @@ func TestStreakObserveIdempotentByMessageID(t *testing.T) {
 	}
 }
 
-// Pre-v0.2.3 state files may carry a backfill-inflated streak with no
-// seen_ids; loading caps it at the threshold instead of reporting 361.
-func TestStreakStoreCapsInflatedLegacyStreak(t *testing.T) {
+// Pre-v0.2.4 state may carry a backfill-inflated streak (observed
+// 276/361, and 29 after v0.2.3 capped then replays re-added). The
+// count is untrusted, so loading clears it instead of keeping the
+// breaker tripped on owned work; counting restarts from zero.
+func TestStreakStoreClearsInflatedLegacyStreak(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "policy_state.json")
-	if err := os.WriteFile(path, []byte(`{"oc_group_fake":{"streak":361,"participants":["ou_bot_a"]}}`), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(`{"oc_group_fake":{"streak":361,"participants":["ou_bot_a"],"seen_ids":["om_x"]}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	s, err := OpenStreakStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap := s.Observe(groupID, "om_new", "ou_bot_a", true, false, time.Now())
-	if snap.Streak != CircuitBreakerThreshold+1 {
-		t.Errorf("capped legacy streak+1 = %d, want %d", snap.Streak, CircuitBreakerThreshold+1)
+	snap := s.Observe(groupID, "om_new", "ou_bot_a", true, false, time.Time{}, time.Now())
+	if snap.Streak != 1 || snap.Participants != 1 {
+		t.Errorf("cleared legacy streak+1 = %+v, want streak 1 participants 1", snap)
+	}
+	// State stamped by replay-safe counting keeps a legitimately
+	// tripped streak across restarts.
+	if err := os.WriteFile(path, []byte(`{"oc_group_fake":{"streak":25,"participants":["ou_bot_a"],"counting_version":1}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err = OpenStreakStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap = s.Observe(groupID, "om_new2", "ou_bot_a", true, false, time.Time{}, time.Now())
+	if snap.Streak != 26 {
+		t.Errorf("stamped tripped streak+1 = %d, want 26", snap.Streak)
+	}
+}
+
+// A first-seen backfill replay of a bot message created before the
+// owner's last attention must not count toward the post-reset streak
+// (2026-12-28: owner had just spoken, replays still pushed streak to
+// 29). CreateTime carries the Feishu-side creation time.
+func TestPreOwnerAttentionReplayDoesNotCount(t *testing.T) {
+	streaks, err := OpenStreakStore(filepath.Join(t.TempDir(), "policy_state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := New(testCfg(), nil, streaks)
+	ev.Evaluate(groupRec(ownerID)) // owner attention = now
+	old := groupRec("ou_random_bot")
+	old.SenderType = "app"
+	old.CreateTime = fmt.Sprintf("%d", time.Now().Add(-time.Hour).UnixMilli())
+	if d := ev.Evaluate(old); d.Features.BotStreak != 0 || d.Features.CircuitBreaker {
+		t.Errorf("pre-owner replay streak = %d, want 0", d.Features.BotStreak)
+	}
+	fresh := groupRec("ou_random_bot")
+	fresh.SenderType = "app"
+	fresh.CreateTime = fmt.Sprintf("%d", time.Now().Add(time.Minute).UnixMilli())
+	if d := ev.Evaluate(fresh); d.Features.BotStreak != 1 {
+		t.Errorf("fresh bot message streak = %d, want 1", d.Features.BotStreak)
 	}
 }

@@ -73,7 +73,7 @@ func TestProcessMessageIgnoredRecordedInDedup(t *testing.T) {
 	if ignoreLogs != 0 {
 		t.Errorf("replay re-evaluated the ignored message (ignore log count drift %d)", ignoreLogs)
 	}
-	if snap := streaks.Observe("oc_group", "om_probe", "ou_other_bot", true, false, time.Now()); snap.Streak != 2 {
+	if snap := streaks.Observe("oc_group", "om_probe", "ou_other_bot", true, false, time.Time{}, time.Now()); snap.Streak != 2 {
 		t.Errorf("streak after one ignored + probe = %d, want 2 (ignored counted exactly once)", snap.Streak)
 	}
 }

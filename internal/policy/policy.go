@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -278,7 +279,11 @@ func (e *Evaluator) applyStreak(rec *inbox.Record, dec *Decision) {
 	if e.streaks == nil {
 		return
 	}
-	snap := e.streaks.Observe(rec.ChatID, rec.MessageID, rec.OpenID, IsBotSender(rec.SenderType), dec.Source == "owner", time.Now())
+	var msgAt time.Time
+	if ms, err := strconv.ParseInt(rec.CreateTime, 10, 64); err == nil && ms > 0 {
+		msgAt = time.UnixMilli(ms)
+	}
+	snap := e.streaks.Observe(rec.ChatID, rec.MessageID, rec.OpenID, IsBotSender(rec.SenderType), dec.Source == "owner", msgAt, time.Now())
 	dec.Features.BotStreak = snap.Streak
 	dec.Features.BotParticipants = snap.Participants
 	dec.Features.CircuitBreaker = snap.Streak >= CircuitBreakerThreshold
@@ -324,7 +329,13 @@ type chatStreak struct {
 	// never counts twice. Kept across owner resets: a replayed
 	// pre-reset message must not re-inflate the streak either.
 	SeenIDs []string `json:"seen_ids,omitempty"`
+	// CountingVersion stamps state written by counting logic that is
+	// replay-safe (v0.2.4+). Older state may carry a streak inflated
+	// by backfill re-counting; see OpenStreakStore migration.
+	CountingVersion int `json:"counting_version,omitempty"`
 }
+
+const countingVersion = 1
 
 // maxSeenIDs bounds the per-chat counted-message memory. Backfill
 // replays at most the last ~50 messages, so 256 is ample headroom.
@@ -358,13 +369,19 @@ func OpenStreakStore(path string) (*StreakStore, error) {
 				s.data[chatID] = &chatStreak{}
 				continue
 			}
-			// Pre-v0.2.3 state has no SeenIDs and its streak may be
-			// inflated by backfill re-counting ignored messages
-			// (observed 276/361). Cap it at the threshold: the
-			// breaker stays tripped until owner attention, but the
-			// reported number is sane again.
-			if len(cs.SeenIDs) == 0 && cs.Streak > CircuitBreakerThreshold {
-				cs.Streak = CircuitBreakerThreshold
+			// Pre-v0.2.4 state may carry a streak inflated by
+			// backfill re-counting ignored messages (observed
+			// 276/361; v0.2.3 capped it at the threshold, then
+			// first-seen replays pushed it back to 29 even though
+			// the owner had just spoken). Such a count is
+			// untrusted — there is no way to tell a real 20 from
+			// replay inflation — so clear it and count afresh;
+			// a genuinely looping room re-trips within a few
+			// messages. State stamped by v0.2.4+ counting is
+			// replay-safe and keeps a legitimately tripped streak.
+			if cs.CountingVersion < countingVersion && cs.Streak > CircuitBreakerThreshold {
+				cs.Streak = 0
+				cs.Participants = nil
 			}
 		}
 	}
@@ -393,7 +410,12 @@ func snapshotOf(cs *chatStreak, now time.Time) StreakSnapshot {
 // the participant set; an owner message resets both and stamps attention.
 // Idempotent per messageID: observing the same message again (backfill
 // replay) returns the current snapshot without counting it twice.
-func (s *StreakStore) Observe(chatID, messageID, senderID string, isBot, isOwner bool, now time.Time) StreakSnapshot {
+// msgAt is the Feishu-side creation time (zero when unknown, e.g.
+// realtime events): a bot message created at or before the owner's last
+// attention belongs to the pre-reset era, so a first-seen backfill
+// replay of it must not count toward the new streak; symmetrically, a
+// replayed old owner message must not reset a newer streak.
+func (s *StreakStore) Observe(chatID, messageID, senderID string, isBot, isOwner bool, msgAt, now time.Time) StreakSnapshot {
 	if chatID == "" {
 		return StreakSnapshot{}
 	}
@@ -409,6 +431,14 @@ func (s *StreakStore) Observe(chatID, messageID, senderID string, isBot, isOwner
 		cs.SeenIDs = append(cs.SeenIDs, messageID)
 		if len(cs.SeenIDs) > maxSeenIDs {
 			cs.SeenIDs = cs.SeenIDs[len(cs.SeenIDs)-maxSeenIDs:]
+		}
+	}
+	cs.CountingVersion = countingVersion
+	if !msgAt.IsZero() && cs.LastOwnerAt > 0 {
+		lastOwner := time.Unix(int64(cs.LastOwnerAt), 0)
+		if (isBot && !msgAt.After(lastOwner)) || (isOwner && msgAt.Before(lastOwner)) {
+			_ = s.saveLocked()
+			return snapshotOf(cs, now)
 		}
 	}
 	switch {
@@ -449,6 +479,7 @@ func (s *StreakStore) Reset(chatID string, now time.Time) StreakSnapshot {
 	cs.Streak = 0
 	cs.Participants = nil
 	cs.LastOwnerAt = float64(now.Unix())
+	cs.CountingVersion = countingVersion
 	snap := snapshotOf(cs, now)
 	_ = s.saveLocked()
 	return snap
