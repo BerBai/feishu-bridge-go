@@ -18,5 +18,6 @@ Reply-format split (hybrid, owner-approved 2026-12-23): long-form reading conten
 Configuration defaults to `config.yaml`; pass `--config <path>` before the subcommand for another instance. Runtime data is stored beside the configured inbox path.
 
 See `docs/OPERATIONS.md` for switching and rollback notes.
+A sanitized Muse hook prompt template (placeholders only, no deployment-specific names, paths, or IDs) lives at `examples/muse-hook-prompt-template.md`.
 
 Release notes and per-bot upgrade checklists: see `CHANGELOG.md`. Peer bots should register each other with both `open_id` and `app_id` in `peer_rules` (doctor warns when `app_id` is missing); `bridge doctor` prints the bot's own full app_id for mutual registration.
