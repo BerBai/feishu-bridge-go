@@ -27,6 +27,25 @@ Use `--update` for an existing app and `--group-msg` only when group history bac
 
 Setup requests these tenant scopes (single source: `setup.BaseScopes`): `im:message`, `im:message:send_as_bot`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:message.group_at_msg.include_bot:readonly`, `im:chat:readonly`, `im:chat.members:read`, `im:resource`, `im:message.reactions:read`, `im:message:update`, `docx:document:readonly`, `wiki:wiki:readonly`, `sheets:spreadsheet:readonly`, `bitable:app:readonly`. The `include_bot` / `im:chat*` scopes are required for multi-bot groups (bot-included group @ events, chat/member visibility); they were added in v0.2.1 after a peer deployment proved setup was silently missing them. For any bot joining a multi-bot group, also enable `im:message.group_msg` (admin approval + publish) so disconnect windows can be backfilled — `doctor` reports `backfill_degraded` until it is live.
 
+## Watchdog scripts (shipped with the bridge)
+
+`scripts/run_listen.sh` (restart loop) and `scripts/listen-watchdog.sh`
+(liveness judge, run it from cron every few minutes) ship in the repo
+and are path-parameterized — copy them as-is, do not adapt paths by
+hand: `BRIDGE_CONFIG` (default `~/workspace/muse-feishu-bridge/config.yaml`),
+`BRIDGE_HEALTH` / `BRIDGE_LOG` (default under `<config dir>/data/`),
+`BRIDGE_BIN` (default `<repo>/bin/bridge`), `BRIDGE_RUN_LISTEN`
+(default `<repo>/scripts/run_listen.sh`). Both carry a version marker
+(`bridge-watchdog-version` / `bridge-run-listen-version`); `doctor`
+checks the marker and warns when the deployed copy is stale. If cron
+runs a copy outside the repo, point `BRIDGE_WATCHDOG_SCRIPT` /
+`BRIDGE_RUN_LISTEN_SCRIPT` at it so doctor checks the real copy.
+The watchdog repulls listen on binary-mtime drift and immediately
+relaunches when health is fresh but both listen and the restart loop
+are gone (VM replacement). `doctor` also probes which
+`setup.BaseScopes` are actually in effect (new tenant-token scope
+list; `--skip-scopes` to skip offline).
+
 ## Switch checklist
 
 Do not switch while the Python listener and Go listener would run against the same app at the same time. Feishu long connections are cluster-mode: only one client receives a given event.

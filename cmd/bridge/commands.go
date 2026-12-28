@@ -34,6 +34,7 @@ func (s *stringList) Set(v string) error {
 func cmdDoctor(configPath string, args []string) int {
 	fs := newFlagSet("doctor")
 	addConfigFlag(fs, &configPath)
+	skipScopes := fs.Bool("skip-scopes", false, "跳过应用 scope 实际开通状态探测（离线时用）")
 	if !parseFlags(fs, args) {
 		return 2
 	}
@@ -83,6 +84,10 @@ func cmdDoctor(configPath string, args []string) int {
 	printOpenStreams(cfg)
 	fmt.Printf("dedup: window_hours=%d\n", cfg.Dedup.WindowHours)
 	printHealth(cfg)
+	printWatchdogScripts()
+	if !*skipScopes {
+		printScopes(cfg)
+	}
 	printAPIUsage(cfg)
 	inboxStore := inbox.New(cfg.Bridge.InboxPath, nil)
 	if records, err := inboxStore.ListNew(); err == nil {

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# bridge-watchdog-version: 2
 # Go 桥看门狗：按连接状态判活，不只看 health 新鲜度。
 # 2026-12-17 71 分钟断线教训：healthLoop 每 10 秒无条件刷新 updated_at，
 # 进程活着但 WS 已死时旧判活永远「新鲜」；且旧逻辑在 health 过期但进程在时
@@ -15,11 +16,30 @@
 #      构建时刻）超 2 秒 → 杀 listen 待重拉，让 pull/重建后的新版真正生效
 #      （2026-12-27 多家运行版旧于磁盘版、新登记不生效且 doctor 看不出）。
 #      health 无 binary_mtime（旧版）时不判，避免误杀；旧版升级到带此字段
-#      的版本需手动重拉一次，之后自动。路径可用环境变量覆盖。
+#      的版本需手动重拉一次，之后自动。
+#   6. 虚拟机替换立即拉起：health 还新鲜但记录 pid 已死（或 pid 被复用、
+#      cmdline 不是 bridge listen）且 run_listen 循环也不在了 → 不等
+#      health 过期，立即拉起 run_listen（小二 2026-12-28 本地改动入上游；
+#      VM 替换后旧 pid/run_listen 一起消失，旧逻辑要白等 120 秒）。
+#      run_listen 还在时它 10 秒内自会重拉，看门狗不插手，避免双循环。
+# 路径全部可覆盖，别家 pull 后照抄即可（此前写死小满目录，照抄会
+# 指向别人的 config/health）：
+#   BRIDGE_CONFIG     配置，默认 ~/workspace/muse-feishu-bridge/config.yaml
+#   BRIDGE_HEALTH     默认 <config 目录>/data/health.json
+#   BRIDGE_LOG        默认 <config 目录>/data/listen-go.log
+#   BRIDGE_BIN        默认 <仓根>/bin/bridge（按脚本位置推导）
+#   BRIDGE_RUN_LISTEN 默认 <仓根>/scripts/run_listen.sh
+# doctor 会核对本脚本的 bridge-watchdog-version 标记，cron 跑的是别处
+# 旧副本时设 BRIDGE_WATCHDOG_SCRIPT 指向它，doctor 才能查出过旧。
 set -u
-HEALTH="${BRIDGE_HEALTH:-$HOME/workspace/muse-feishu-bridge/data/health.json}"
-LOG="${BRIDGE_LOG:-$HOME/workspace/muse-feishu-bridge/data/listen-go.log}"
-BRIDGE_BIN="${BRIDGE_BIN:-$HOME/workspace/feishu-bridge-go/bin/bridge}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+CONFIG="${BRIDGE_CONFIG:-$HOME/workspace/muse-feishu-bridge/config.yaml}"
+HEALTH="${BRIDGE_HEALTH:-$(dirname "$CONFIG")/data/health.json}"
+LOG="${BRIDGE_LOG:-$(dirname "$CONFIG")/data/listen-go.log}"
+BRIDGE_BIN="${BRIDGE_BIN:-$REPO_ROOT/bin/bridge}"
+RUN_LISTEN="${BRIDGE_RUN_LISTEN:-$REPO_ROOT/scripts/run_listen.sh}"
+mkdir -p "$(dirname "$LOG")"
 now=$(date +%s)
 
 pid=0; ws_state=""; upd=0; ncs=0; frame=0; bin_mtime=0
@@ -37,6 +57,22 @@ EOF
 fi
 fresh=0
 [ $((now-upd)) -le 120 ] && fresh=1
+
+pid_is_listen() {
+  [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null &&
+    tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q "listen"
+}
+
+# 判据 6：health 新鲜但 listen 与 run_listen 都不在（虚拟机替换形态）。
+# pid=0（health 无 pid 字段）时不判，交给下面的过期分支。
+if [ "$fresh" = 1 ] && [ "$pid" -gt 0 ] && ! pid_is_listen; then
+  if pgrep -af '[r]un_listen\.sh' 2>/dev/null | grep -qF "$RUN_LISTEN"; then
+    exit 0 # run_listen 还在，10 秒内自会重拉，不插手免双循环
+  fi
+  echo "$(date '+%F %T') watchdog: health 新鲜但 pid=$pid 已死且 run_listen 不在（虚拟机替换？），立即拉起" >>"$LOG"
+  BRIDGE_BIN="$BRIDGE_BIN" BRIDGE_CONFIG="$CONFIG" BRIDGE_LOG="$LOG" nohup bash "$RUN_LISTEN" >/dev/null 2>&1 &
+  exit 0
+fi
 
 kill_listen() {
   # 只杀 health.json 记录的 pid，且确认其 cmdline 是 bridge listen，避免误杀。
@@ -77,7 +113,7 @@ if [ "$fresh" = 1 ] && [ "$ws_state" = "connected" ]; then
       echo "$(date '+%F %T') watchdog: ws_state=connected 但 last_frame_at 已停滞 $((now-frame))s，杀 listen(pid=$pid) 待重拉" >>"$LOG"
     else
       echo "$(date '+%F %T') watchdog: 帧停滞 $((now-frame))s 但 pid=$pid 不可杀，拉起 run_listen" >>"$LOG"
-      nohup bash "$HOME/workspace/feishu-bridge-go/scripts/run_listen.sh" >/dev/null 2>&1 &
+      BRIDGE_BIN="$BRIDGE_BIN" BRIDGE_CONFIG="$CONFIG" BRIDGE_LOG="$LOG" nohup bash "$RUN_LISTEN" >/dev/null 2>&1 &
     fi
   fi
   exit 0
@@ -92,7 +128,7 @@ if [ "$fresh" = 1 ] && [ "$ws_state" != "connected" ]; then
         echo "$(date '+%F %T') watchdog: ws_state=$ws_state 已持续 $((now-ncs))s，杀 listen(pid=$pid) 待重拉" >>"$LOG"
       else
         echo "$(date '+%F %T') watchdog: ws_state=$ws_state 已持续 $((now-ncs))s，但 pid=$pid 不可杀，拉起 run_listen" >>"$LOG"
-        nohup bash "$HOME/workspace/feishu-bridge-go/scripts/run_listen.sh" >/dev/null 2>&1 &
+        BRIDGE_BIN="$BRIDGE_BIN" BRIDGE_CONFIG="$CONFIG" BRIDGE_LOG="$LOG" nohup bash "$RUN_LISTEN" >/dev/null 2>&1 &
       fi
     fi
     exit 0
@@ -114,7 +150,7 @@ fi
 # 而无限等待（2026-12-19 06:05 实测卡死）。
 if [ "$pid" -gt 0 ] && ! kill -0 "$pid" 2>/dev/null; then
   echo "$(date '+%F %T') watchdog: health 过期且记录 pid=$pid 已死，已拉起" >>"$LOG"
-  nohup bash "$HOME/workspace/feishu-bridge-go/scripts/run_listen.sh" >/dev/null 2>&1 &
+  BRIDGE_BIN="$BRIDGE_BIN" BRIDGE_CONFIG="$CONFIG" BRIDGE_LOG="$LOG" nohup bash "$RUN_LISTEN" >/dev/null 2>&1 &
   exit 0
 fi
 if pgrep -f '[b]ridge .*listen' >/dev/null 2>&1; then
@@ -126,4 +162,4 @@ if pgrep -f '[b]ridge .*listen' >/dev/null 2>&1; then
   exit 0
 fi
 echo "$(date '+%F %T') watchdog: listen 不在/假死，已拉起" >>"$LOG"
-nohup bash "$HOME/workspace/feishu-bridge-go/scripts/run_listen.sh" >/dev/null 2>&1 &
+BRIDGE_BIN="$BRIDGE_BIN" BRIDGE_CONFIG="$CONFIG" BRIDGE_LOG="$LOG" nohup bash "$RUN_LISTEN" >/dev/null 2>&1 &

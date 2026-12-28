@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.2.2 — 2026-12-28（攒版三项：setup --name / 看门狗随桥分发 / doctor scope 探测）
+
+背景：Jason 选 B 方案三项攒一版。阿澈的看门狗是旧版适配脚本、
+替换二进制后不自动重拉；小二有本地未提交的虚拟机替换保活改动；
+setup 清单补齐 scope 后 doctor 仍看不出应用实际开通了哪些。
+
+- **setup --name 默认改读 config self_name**：CLI 默认值曾写死
+  「小满」，别家跑 `setup --update` 不带 --name 时确认页应用名会
+  变小满（小二实测坑）。默认值改空，空时读 config 的 self_name。
+- **看门狗随桥分发**：`scripts/listen-watchdog.sh` 与
+  `scripts/run_listen.sh` 路径全部参数化（BRIDGE_CONFIG /
+  BRIDGE_HEALTH / BRIDGE_LOG / BRIDGE_BIN / BRIDGE_RUN_LISTEN，
+  默认值按脚本位置与 config 目录推导，小满现行布局不变），别家
+  pull 后照抄不再指向别人的 config。两脚本带版本标记
+  （bridge-watchdog-version / bridge-run-listen-version: 2），
+  doctor 核对标记、过旧明确警告（cron 跑别处副本时设
+  BRIDGE_WATCHDOG_SCRIPT / BRIDGE_RUN_LISTEN_SCRIPT 指向它）。
+- **虚拟机替换立即拉起**：health 还新鲜但记录 pid 已死且
+  run_listen 循环也不在时，看门狗不等 health 过期、立即拉起
+  （小二本地改动入上游）；run_listen 还在时不插手，免双循环。
+- **doctor scope 探测**：doctor 显示 setup.BaseScopes 各项实际
+  开通状态（探测方式：新版 tenant token 的有效 scope 清单，
+  已配置但未发布/未审批的不计入生效；`--skip-scopes` 可跳过），
+  缺失项给出 `setup --update` 补救提示；im:message.group_msg
+  单独显示。探测失败只警告、不判 doctor 失败。
+- 版本号 0.2.1 → 0.2.2（向后兼容的问题修复，SemVer PATCH）。
+
+各家 pull 后：重建二进制；把 cron 实际执行的看门狗/run_listen
+换成仓内 scripts/ 版本（或设 BRIDGE_WATCHDOG_SCRIPT 指向旧副本
+先让 doctor 报过旧再换）；跑 doctor 确认 listen_version=0.2.2、
+watchdog_script version=2、scopes 缺失项按提示补。hook 同步清单
+无新增项（沿用 v0.2.1 OPERATIONS 清单）。
+
 ## v0.2.1 — 2026-12-28（setup 权限清单补齐 + hook 同步清单）
 
 背景：12-28 问题汇总后 Jason 指示继续完善。十一实证 setup 清单缺
