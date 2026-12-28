@@ -16,9 +16,16 @@ func TestBuildAddons(t *testing.T) {
 	if addons.Preset == nil || *addons.Preset {
 		t.Fatalf("Preset = %v, want false pointer", addons.Preset)
 	}
-	wantScopes := []string{"im:message", "im:message:send_as_bot", "im:message.p2p_msg:readonly", "im:message.group_at_msg:readonly", "im:resource", "im:message.reactions:read", "im:message:update", "docx:document:readonly", "wiki:wiki:readonly", "sheets:spreadsheet:readonly", "bitable:app:readonly"}
+	wantScopes := []string{"im:message", "im:message:send_as_bot", "im:message.p2p_msg:readonly", "im:message.group_at_msg:readonly", "im:message.group_at_msg.include_bot:readonly", "im:chat:readonly", "im:chat.members:read", "im:resource", "im:message.reactions:read", "im:message:update", "docx:document:readonly", "wiki:wiki:readonly", "sheets:spreadsheet:readonly", "bitable:app:readonly"}
 	if strings.Join(addons.Scopes.Tenant, ",") != strings.Join(wantScopes, ",") {
 		t.Fatalf("scopes = %v", addons.Scopes.Tenant)
+	}
+	// Manual remediation must list every base scope (single source).
+	remediation := ManualRemediation()
+	for _, scope := range BaseScopes {
+		if !strings.Contains(remediation, scope) {
+			t.Fatalf("ManualRemediation missing scope %s: %s", scope, remediation)
+		}
 	}
 	if len(addons.Events.Items.Tenant) != 3 || addons.Callbacks.Items[0] != "card.action.trigger" {
 		t.Fatalf("events/callbacks = %+v %+v", addons.Events, addons.Callbacks)

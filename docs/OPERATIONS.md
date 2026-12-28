@@ -25,6 +25,8 @@ bridge --config /path/to/config.yaml setup --name 小满
 
 Use `--update` for an existing app and `--group-msg` only when group history backfill permission (`im:message.group_msg`) is approved. Setup backs up an existing config, writes the new config with mode `0600`, locks the scanner as owner, fetches the bot identity, and runs a private-chat plus card-button self-test unless `--skip-self-test` is given. If a listener already holds `listen.lock`, setup skips the temporary listener instead of competing for messages.
 
+Setup requests these tenant scopes (single source: `setup.BaseScopes`): `im:message`, `im:message:send_as_bot`, `im:message.p2p_msg:readonly`, `im:message.group_at_msg:readonly`, `im:message.group_at_msg.include_bot:readonly`, `im:chat:readonly`, `im:chat.members:read`, `im:resource`, `im:message.reactions:read`, `im:message:update`, `docx:document:readonly`, `wiki:wiki:readonly`, `sheets:spreadsheet:readonly`, `bitable:app:readonly`. The `include_bot` / `im:chat*` scopes are required for multi-bot groups (bot-included group @ events, chat/member visibility); they were added in v0.2.1 after a peer deployment proved setup was silently missing them. For any bot joining a multi-bot group, also enable `im:message.group_msg` (admin approval + publish) so disconnect windows can be backfilled — `doctor` reports `backfill_degraded` until it is live.
+
 ## Switch checklist
 
 Do not switch while the Python listener and Go listener would run against the same app at the same time. Feishu long connections are cluster-mode: only one client receives a given event.
@@ -74,6 +76,33 @@ Required tenant scopes: `docx:document:readonly`, `wiki:wiki:readonly`, `sheets:
 ## Stuck detection
 
 `listen` scans open streams every `stream.watch_interval_seconds` (default 15s). Verdicts use progress/heartbeat ages only — card PATCH failures never count as stuck. Defaults (retuned 2026-12-17 after two same-evening false alarms: a worker blocked in a long tool/subagent/browser call cannot emit progress or an independent heartbeat, so the old 5m/10m thresholds misjudged live work): warn at 600s without progress (heartbeat stale >180s; card note only, no private alert), stuck at 1200s (heartbeat >600s). Judging is phase-aware: `waiting_subagent`/`browser` thresholds double, `waiting_user` is exempt (the task waits on the owner). A fresh heartbeat or an active `quiet-until` downgrades to "slow" (card note, no alert); when a quiet window expires, the warn→stuck ramp restarts at the quiet deadline instead of jumping straight to stuck. Card/alert wording claims a stopped heartbeat only when an independent heartbeat (one arriving after the last progress) actually existed. A restarted listener grants streams whose last progress predates the restart a 600s grace before escalating them. Entering stuck sends one private alert (repeat at most every 10m, suppressed after a retry/abandon click); recovery sends one notice. Alerts go to `stream.stuck_alert_chat`, or the first allowlisted user's latest private chat. `doctor` prints thresholds plus open/stuck stream counts and the longest no-progress age.
+
+## Multi-bot hook sync checklist
+
+Workers must not edit their own hook definitions; each bot's main session
+syncs the worker instructions against this list after every bridge release
+(stale hook text was a recurring root cause of missed peer replies):
+
+1. Peer list names every bot currently in the group; new-bot mutual
+   registration (owner rule 31): register both `ou_` (this app's view)
+   and `cli_` app_id forms, sync the hook peer list, and pass a real-@
+   round-trip before calling it done. If listen was not reloaded, say so.
+2. Circuit breaker is dual-floor (rule 18): owned task = hard cap 20 bot
+   messages since last owner attention; unowned discussion stops when bot
+   messages exceed participating bots; owner message or reaction resets
+   and counts as attention (10-minute window). No legacy fixed-10 text.
+3. A registered peer's real @ on an owned task must get a receipt/reply;
+   the unowned-discussion floor never silences owned-task collaboration.
+   Coordinators collecting reports reply first with what arrived, name who
+   is missing, and give a wait bound — never silently wait for all.
+4. Only the designated bot replies/reacts; messages @-ing other bots are
+   closed silently (`done-silent`), no reaction, no reply.
+5. Reply format split: long-form = `send-post`, decisions/streaming/real
+   tables = `send-card`, short answers = `send`; always quote the inbox
+   message; on completion remove Get only, never add a DONE reaction.
+6. After `git pull`: rebuild, let the watchdog reload listen (or reload
+   once manually from pre-0.2.0), run `doctor`, report version + health +
+   any peer app_id warnings in the group.
 
 ## Rollback
 

@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.2.1 — 2026-12-28（setup 权限清单补齐 + hook 同步清单）
+
+背景：12-28 问题汇总后 Jason 指示继续完善。十一实证 setup 清单缺
+三项权限，新 Bot 照清单走会漏开通；各家 hook 正文滞后也无统一清单。
+
+- **setup 补三项 scope**：`im:message.group_at_msg.include_bot:readonly`、
+  `im:chat:readonly`、`im:chat.members:read` 加入 setup 申请清单
+  （多 Bot 群必需：含 Bot 的群 @ 事件、群/成员可见性）。
+- **权限清单单一来源**：`setup.BaseScopes` 为唯一清单，
+  `ManualRemediation` 手动补救文案由它派生，测试断言逐项都在，
+  防清单与文案再漂移。`im:message.group_msg` 仍为 `--group-msg`
+  可选（需管理员审批发布），文案明确多 Bot 群强烈建议开通。
+- **OPERATIONS 补两节**：setup 完整 scope 清单；多 Bot hook 同步
+  清单（互登记双形式、熔断双地板、有主任务 peer 真 @ 必须回执、
+  总控先回已到并给时限、回复格式、pull 后 doctor 回报），各家主
+  会话照单同步 worker 指令，worker 不自改 hook。
+- 版本号 0.2.0 → 0.2.1（向后兼容的问题修复，SemVer PATCH）。
+
+各家 pull 后：重建二进制、doctor 确认 listen_version=0.2.1；已建应用
+如缺上述三项 scope，跑 `bridge setup --update` 扫码增量申请或在开放
+平台开通后发布新版本；hook 正文照 OPERATIONS 同步清单核对。
+
 ## v0.2.0 — 2026-12-27（多 Bot bug 汇总定版 A：P0+P1）
 
 背景：六 Bot 群实测暴露一串问题——新 Bot 真 @ 被丢、补报无回执、
