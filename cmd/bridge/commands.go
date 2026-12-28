@@ -1255,7 +1255,7 @@ func cmdSetup(configPath string, args []string) int {
 	addConfigFlag(fs, &configPath)
 	update := fs.Bool("update", false, "更新已有应用")
 	groupMsg := fs.Bool("group-msg", false, "申请 im:message.group_msg")
-	name := fs.String("name", "小满", "应用名称")
+	name := fs.String("name", "", "应用名称（默认读 config 的 self_name）")
 	desc := fs.String("desc", "Muse 个人助理飞书桥", "应用描述")
 	avatar := fs.String("avatar-url", "", "头像 URL")
 	timeout := fs.Int("timeout", 600, "扫码等待秒数")
