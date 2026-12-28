@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,9 +39,15 @@ func testCfg() *config.Config {
 	}
 }
 
+var groupRecSeq int
+
+// groupRec gives each record a unique message_id, like real traffic:
+// streak counting is idempotent per message_id, so reusing one ID
+// across Evaluate calls would (correctly) count only once.
 func groupRec(openID string) *inbox.Record {
+	groupRecSeq++
 	return &inbox.Record{
-		MessageID: "om_test", ChatID: groupID, ChatType: "group",
+		MessageID: fmt.Sprintf("om_test_%d", groupRecSeq), ChatID: groupID, ChatType: "group",
 		OpenID: openID, SenderType: "user", MsgType: "text", Text: "hello",
 	}
 }
@@ -562,20 +569,20 @@ func TestStreakStorePersistenceAndCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s1.Observe(groupID, "ou_bot_a", true, false, time.Now()).Streak; got != 1 {
+	if got := s1.Observe(groupID, "om_a", "ou_bot_a", true, false, time.Now()).Streak; got != 1 {
 		t.Errorf("Observe = %d", got)
 	}
-	if got := s1.Observe("", "ou_bot_a", true, false, time.Now()).Streak; got != 0 {
+	if got := s1.Observe("", "om_a", "ou_bot_a", true, false, time.Now()).Streak; got != 0 {
 		t.Errorf("Observe empty chat = %d", got)
 	}
 	s2, err := OpenStreakStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s2.Observe(groupID, "ou_bot_a", true, false, time.Now()).Streak; got != 2 {
+	if got := s2.Observe(groupID, "om_b", "ou_bot_a", true, false, time.Now()).Streak; got != 2 {
 		t.Errorf("reopened Observe = %d, want 2 (persisted)", got)
 	}
-	if got := s2.Observe(groupID, ownerID, false, true, time.Now()).Streak; got != 0 {
+	if got := s2.Observe(groupID, "om_c", ownerID, false, true, time.Now()).Streak; got != 0 {
 		t.Errorf("owner Observe = %d, want reset", got)
 	}
 	// Corrupt state file: Open tolerates it and starts fresh.
@@ -586,7 +593,7 @@ func TestStreakStorePersistenceAndCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s3.Observe(groupID, "ou_bot_a", true, false, time.Now()).Streak; got != 1 {
+	if got := s3.Observe(groupID, "om_d", "ou_bot_a", true, false, time.Now()).Streak; got != 1 {
 		t.Errorf("corrupt-state Observe = %d, want 1", got)
 	}
 }
@@ -650,16 +657,16 @@ func TestStreakStoreLegacyMigrationAndAttentionWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if snap := s.Observe(groupID, "ou_bot_a", true, false, now); snap.Streak != 8 || snap.Participants != 1 {
+	if snap := s.Observe(groupID, "om_e", "ou_bot_a", true, false, now); snap.Streak != 8 || snap.Participants != 1 {
 		t.Errorf("legacy migrated snap = %+v, want streak8 participants1", snap)
 	}
 	// Attention expires after the window.
 	s.Reset(groupID, now.Add(-OwnerAttentionWindow-time.Minute))
-	if snap := s.Observe(groupID, "ou_bot_a", true, false, now); snap.OwnerAttention {
+	if snap := s.Observe(groupID, "om_f", "ou_bot_a", true, false, now); snap.OwnerAttention {
 		t.Errorf("stale attention = %+v, want expired", snap)
 	}
 	s.Reset(groupID, now.Add(-time.Minute))
-	if snap := s.Observe(groupID, "ou_bot_a", true, false, now); !snap.OwnerAttention {
+	if snap := s.Observe(groupID, "om_g", "ou_bot_a", true, false, now); !snap.OwnerAttention {
 		t.Errorf("fresh attention = %+v, want present", snap)
 	}
 }
@@ -754,5 +761,55 @@ func TestNonPeerBotReasonDistinguishesCases(t *testing.T) {
 	wrongChat.Mentions = []inbox.Mention{mentionSelf()}
 	if got := NonPeerBotReason(cfg, wrongChat); !strings.Contains(got, "unregistered chat") {
 		t.Errorf("wrong-chat reason = %q", got)
+	}
+}
+
+// Regression (2026-12-28, 小二/阿澈): history backfill replayed ignored
+// bot messages every minute and each replay re-counted the streak,
+// inflating bot_streak to 276/361 and tripping the breaker on owned
+// work. Observing the same message_id again must not count twice,
+// including after an owner reset (pre-reset replays stay counted-once).
+func TestStreakObserveIdempotentByMessageID(t *testing.T) {
+	streaks, err := OpenStreakStore(filepath.Join(t.TempDir(), "policy_state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := New(testCfg(), nil, streaks)
+	bot := groupRec("ou_random_bot")
+	bot.SenderType = "app"
+	for i := 0; i < 5; i++ {
+		d := ev.Evaluate(bot)
+		if d.Features.BotStreak != 1 {
+			t.Fatalf("replay %d streak = %d, want 1", i, d.Features.BotStreak)
+		}
+	}
+	// Owner resets; replaying the pre-reset bot message must not
+	// re-inflate the streak.
+	ev.Evaluate(groupRec(ownerID))
+	if d := ev.Evaluate(bot); d.Features.BotStreak != 0 {
+		t.Errorf("pre-reset replay after owner reset streak = %d, want 0", d.Features.BotStreak)
+	}
+	// A genuinely new bot message still counts.
+	fresh := groupRec("ou_random_bot")
+	fresh.SenderType = "app"
+	if d := ev.Evaluate(fresh); d.Features.BotStreak != 1 {
+		t.Errorf("fresh bot message streak = %d, want 1", d.Features.BotStreak)
+	}
+}
+
+// Pre-v0.2.3 state files may carry a backfill-inflated streak with no
+// seen_ids; loading caps it at the threshold instead of reporting 361.
+func TestStreakStoreCapsInflatedLegacyStreak(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy_state.json")
+	if err := os.WriteFile(path, []byte(`{"oc_group_fake":{"streak":361,"participants":["ou_bot_a"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenStreakStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := s.Observe(groupID, "om_new", "ou_bot_a", true, false, time.Now())
+	if snap.Streak != CircuitBreakerThreshold+1 {
+		t.Errorf("capped legacy streak+1 = %d, want %d", snap.Streak, CircuitBreakerThreshold+1)
 	}
 }

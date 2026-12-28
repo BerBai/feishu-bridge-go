@@ -647,6 +647,18 @@ func (r *Runner) rescueUnknownPeer(ctx context.Context, rec *inbox.Record) bool 
 	return false
 }
 
+// markSeen records a message_id in dedup without inboxing it, so
+// backfill replays skip it at the Exists check instead of re-running
+// policy evaluation (and its circuit-breaker counting) every pass.
+func (r *Runner) markSeen(messageID string) {
+	if r.dedup == nil || messageID == "" {
+		return
+	}
+	if err := r.dedup.Add(messageID); err != nil {
+		r.logf("dedup 记录失败 %s: %s", messageID, err)
+	}
+}
+
 func (r *Runner) processMessage(ctx context.Context, rec *inbox.Record) bool {
 	if rec == nil || rec.OpenID == "" {
 		return false
@@ -665,10 +677,16 @@ func (r *Runner) processMessage(ctx context.Context, rec *inbox.Record) bool {
 	if !dec.Accept {
 		r.logf("忽略消息 %s: %s sender=%s sender_type=%s sender_app_id=%s chat=%s mentions_self=%v",
 			rec.MessageID, dec.Reason, rec.OpenID, rec.SenderType, rec.SenderAppID, rec.ChatID, dec.Features.MentionsSelf)
+		// Record ignored messages in dedup too: otherwise every
+		// history-backfill pass re-evaluates them, re-counting the
+		// circuit-breaker streak (bot_streak inflated to 276/361,
+		// 2026-12-28) and re-logging the same ignore each minute.
+		r.markSeen(rec.MessageID)
 		return false
 	}
 	if !feishu.SupportedMsgTypes[rec.MsgType] {
 		r.logf("不支持的消息类型，已跳过: %s message_id=%s", rec.MsgType, rec.MessageID)
+		r.markSeen(rec.MessageID)
 		return false
 	}
 	rec.Source = dec.Source

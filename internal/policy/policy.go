@@ -278,7 +278,7 @@ func (e *Evaluator) applyStreak(rec *inbox.Record, dec *Decision) {
 	if e.streaks == nil {
 		return
 	}
-	snap := e.streaks.Observe(rec.ChatID, rec.OpenID, IsBotSender(rec.SenderType), dec.Source == "owner", time.Now())
+	snap := e.streaks.Observe(rec.ChatID, rec.MessageID, rec.OpenID, IsBotSender(rec.SenderType), dec.Source == "owner", time.Now())
 	dec.Features.BotStreak = snap.Streak
 	dec.Features.BotParticipants = snap.Participants
 	dec.Features.CircuitBreaker = snap.Streak >= CircuitBreakerThreshold
@@ -318,7 +318,17 @@ type chatStreak struct {
 	Streak       int      `json:"streak"`
 	Participants []string `json:"participants,omitempty"`
 	LastOwnerAt  float64  `json:"last_owner_at,omitempty"`
+	// SeenIDs are the most recent message_ids already counted, so a
+	// re-observation of the same message (history backfill replaying
+	// ignored bot messages, 2026-12-28 小二/阿澈 bot_streak=276/361)
+	// never counts twice. Kept across owner resets: a replayed
+	// pre-reset message must not re-inflate the streak either.
+	SeenIDs []string `json:"seen_ids,omitempty"`
 }
+
+// maxSeenIDs bounds the per-chat counted-message memory. Backfill
+// replays at most the last ~50 messages, so 256 is ample headroom.
+const maxSeenIDs = 256
 
 type StreakStore struct {
 	path string
@@ -346,6 +356,15 @@ func OpenStreakStore(path string) (*StreakStore, error) {
 		for chatID, cs := range s.data {
 			if cs == nil {
 				s.data[chatID] = &chatStreak{}
+				continue
+			}
+			// Pre-v0.2.3 state has no SeenIDs and its streak may be
+			// inflated by backfill re-counting ignored messages
+			// (observed 276/361). Cap it at the threshold: the
+			// breaker stays tripped until owner attention, but the
+			// reported number is sane again.
+			if len(cs.SeenIDs) == 0 && cs.Streak > CircuitBreakerThreshold {
+				cs.Streak = CircuitBreakerThreshold
 			}
 		}
 	}
@@ -372,13 +391,26 @@ func snapshotOf(cs *chatStreak, now time.Time) StreakSnapshot {
 
 // Observe records one message: bot messages increment the streak and join
 // the participant set; an owner message resets both and stamps attention.
-func (s *StreakStore) Observe(chatID, senderID string, isBot, isOwner bool, now time.Time) StreakSnapshot {
+// Idempotent per messageID: observing the same message again (backfill
+// replay) returns the current snapshot without counting it twice.
+func (s *StreakStore) Observe(chatID, messageID, senderID string, isBot, isOwner bool, now time.Time) StreakSnapshot {
 	if chatID == "" {
 		return StreakSnapshot{}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cs := s.stateLocked(chatID)
+	if messageID != "" {
+		for _, id := range cs.SeenIDs {
+			if id == messageID {
+				return snapshotOf(cs, now)
+			}
+		}
+		cs.SeenIDs = append(cs.SeenIDs, messageID)
+		if len(cs.SeenIDs) > maxSeenIDs {
+			cs.SeenIDs = cs.SeenIDs[len(cs.SeenIDs)-maxSeenIDs:]
+		}
+	}
 	switch {
 	case isBot:
 		cs.Streak++
