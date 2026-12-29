@@ -40,7 +40,17 @@ hand: `BRIDGE_CONFIG` (default `~/workspace/muse-feishu-bridge/config.yaml`),
 checks the marker and warns when the deployed copy is stale. If cron
 runs a copy outside the repo, point `BRIDGE_WATCHDOG_SCRIPT` /
 `BRIDGE_RUN_LISTEN_SCRIPT` at it so doctor checks the real copy.
-The watchdog repulls listen on binary-mtime drift, relaunches
+Since v0.2.6 listen also self-exits on binary-mtime drift (disk binary
+newer than the startup capture by >2s and stable for 10s), so pull +
+rebuild takes effect via the restart loop even if the watchdog cron
+round never actually executes the script body (observed 2026-12-29: a
+scheduler checker judged connected+fresh rounds a no-op and skipped
+the script, so drift repull never fired). The watchdog script (v4)
+rewrites `data/watchdog_last_run` every round; `doctor` prints
+`watchdog_last_run_age_seconds` and warns when it is missing/stale —
+that distinguishes "script never ran" from "ran but chose not to act",
+and drift that does not trigger a repull now logs the blocking reason.
+The watchdog repulls listen on binary-mtime drift (fallback), relaunches
 immediately when the recorded listen pid is dead and the restart loop
 has not revived it within 25 seconds (VM replacement / vanished
 process; the fast-crash `sleep 300` backoff is respected up to 360
@@ -124,9 +134,11 @@ syncs the worker instructions against this list after every bridge release
 5. Reply format split: long-form = `send-post`, decisions/streaming/real
    tables = `send-card`, short answers = `send`; always quote the inbox
    message; on completion remove Get only, never add a DONE reaction.
-6. After `git pull`: rebuild, let the watchdog reload listen (or reload
-   once manually from pre-0.2.0), run `doctor`, report version + health +
-   any peer app_id warnings in the group.
+6. After `git pull`: rebuild; from v0.2.6 listen self-exits on drift
+   and the restart loop reloads it (pre-0.2.6 running builds still need
+   the watchdog repull or one manual reload), run `doctor`, report
+   version + health + watchdog_last_run age + any peer app_id warnings
+   in the group.
 
 ## Rollback
 

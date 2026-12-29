@@ -458,20 +458,21 @@ bridge:
 	}
 	data := filepath.Join(dir, "data")
 	wants := map[string]string{
-		"OutboxPath":      filepath.Join(data, "outbox.jsonl"),
-		"DedupPath":       filepath.Join(data, "dedup.log"),
-		"HealthPath":      filepath.Join(data, "health.json"),
-		"TokenCachePath":  filepath.Join(data, "token_cache.json"),
-		"StreamStatePath": filepath.Join(data, "streams.json"),
-		"PolicyStatePath": filepath.Join(data, "policy_state.json"),
-		"UsagePath":       filepath.Join(data, "api_usage.json"),
-		"HookStatePath":   filepath.Join(data, "hook_state.json"),
+		"OutboxPath":          filepath.Join(data, "outbox.jsonl"),
+		"DedupPath":           filepath.Join(data, "dedup.log"),
+		"HealthPath":          filepath.Join(data, "health.json"),
+		"TokenCachePath":      filepath.Join(data, "token_cache.json"),
+		"StreamStatePath":     filepath.Join(data, "streams.json"),
+		"PolicyStatePath":     filepath.Join(data, "policy_state.json"),
+		"UsagePath":           filepath.Join(data, "api_usage.json"),
+		"HookStatePath":       filepath.Join(data, "hook_state.json"),
+		"WatchdogLastRunPath": filepath.Join(data, "watchdog_last_run"),
 	}
 	got := map[string]string{
 		"OutboxPath": cfg.OutboxPath(), "DedupPath": cfg.DedupPath(),
 		"HealthPath": cfg.HealthPath(), "TokenCachePath": cfg.TokenCachePath(),
 		"StreamStatePath": cfg.StreamStatePath(), "PolicyStatePath": cfg.PolicyStatePath(),
-		"UsagePath": cfg.UsagePath(), "HookStatePath": cfg.HookStatePath(),
+		"UsagePath": cfg.UsagePath(), "HookStatePath": cfg.HookStatePath(), "WatchdogLastRunPath": cfg.WatchdogLastRunPath(),
 	}
 	for k, want := range wants {
 		if got[k] != want {

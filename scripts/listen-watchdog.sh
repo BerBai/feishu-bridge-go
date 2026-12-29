@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bridge-watchdog-version: 3
+# bridge-watchdog-version: 4
 # Go 桥看门狗：按连接状态判活，不只看 health 新鲜度。建议 cron 每 60 秒跑一轮；
 # 间隔拉到 5 分钟，恢复延迟就必然是 5 分钟量级（2026-12-29 小二反馈漏拉
 # 5–7 分钟，排查时先核对 cron 实际间隔与本脚本日志时间戳）。
@@ -29,13 +29,20 @@
 #      静默自退是第一道，这里兜底）。2026-12-18 凌晨教训：只看 ws_state 与
 #      日志静默会误判断线，必须有独立于 SDK 回调的帧时刻判据。
 #   6. 版本漂移：磁盘 bin/bridge 的 mtime 新于 health.binary_mtime（运行版
-#      构建时刻）超 2 秒 → 杀 listen 待重拉，让 pull/重建后的新版真正生效
-#      （2026-12-27 多家运行版旧于磁盘版、新登记不生效且 doctor 看不出）。
-#      health 无 binary_mtime（旧版）时不判，避免误杀。
+#      构建时刻）超 2 秒、且磁盘版已稳定至少 10 秒（防重建写一半误杀）
+#      → 杀 listen 待重拉，让 pull/重建后的新版真正生效（2026-12-27 多家
+#      运行版旧于磁盘版、新登记不生效且 doctor 看不出）。health 无
+#      binary_mtime（旧版）时不判，避免误杀。漂移存在但条件不满足
+#      （health 不新鲜/pid 不可杀/新版未稳定）时打一行日志说明卡在哪，
+#      不再静默退出（2026-12-29 小二漂移窗口零日志、无从定位）。
+#      v0.2.6 起 listen 自身也自查漂移退出，本规则退为兜底。
 #   7. 时钟偏移：updated_at 在未来超 30 秒（虚拟机替换后时钟回拨）不算
 #      新鲜，按过期处理并打日志，不让负年龄把判活无限推迟。
 # 所有非健康分支的等待/拉起/杀进程都打带时间戳日志：静默等待等于漏拉
 # 无证据（2026-12-29 小二三次漏拉均无日志可查）。
+# 每轮无条件写心跳文件 watchdog_last_run（unix 秒，不刷日志）：doctor
+# 据此区分「脚本没真跑」（调度器 checker 判无事跳过正文，2026-12-29
+# 漂移重拉永不触发的根因形态）与「跑了但条件不满足」。
 # 路径全部可覆盖，别家 pull 后照抄即可（此前写死小满目录，照抄会
 # 指向别人的 config/health）：
 #   BRIDGE_CONFIG     配置，默认 ~/workspace/muse-feishu-bridge/config.yaml
@@ -43,6 +50,7 @@
 #   BRIDGE_LOG        默认 <config 目录>/data/listen-go.log
 #   BRIDGE_BIN        默认 <仓根>/bin/bridge（按脚本位置推导）
 #   BRIDGE_RUN_LISTEN 默认 <仓根>/scripts/run_listen.sh
+#   BRIDGE_WATCHDOG_HEARTBEAT 默认 <config 目录>/data/watchdog_last_run
 # doctor 会核对本脚本的 bridge-watchdog-version 标记，cron 跑的是别处
 # 旧副本时设 BRIDGE_WATCHDOG_SCRIPT 指向它，doctor 才能查出过旧。
 set -u
@@ -53,8 +61,11 @@ HEALTH="${BRIDGE_HEALTH:-$(dirname "$CONFIG")/data/health.json}"
 LOG="${BRIDGE_LOG:-$(dirname "$CONFIG")/data/listen-go.log}"
 BRIDGE_BIN="${BRIDGE_BIN:-$REPO_ROOT/bin/bridge}"
 RUN_LISTEN="${BRIDGE_RUN_LISTEN:-$REPO_ROOT/scripts/run_listen.sh}"
-mkdir -p "$(dirname "$LOG")"
+HEARTBEAT="${BRIDGE_WATCHDOG_HEARTBEAT:-$(dirname "$CONFIG")/data/watchdog_last_run}"
+mkdir -p "$(dirname "$LOG")" "$(dirname "$HEARTBEAT")"
 now=$(date +%s)
+# 心跳先行：本轮只要真执行到这里就留痕，与后面判活分支无关。
+printf '%s\n' "$now" >"$HEARTBEAT.tmp.$$" 2>/dev/null && mv -f "$HEARTBEAT.tmp.$$" "$HEARTBEAT" 2>/dev/null || true
 
 log() { echo "$(date '+%F %T') watchdog: $*" >>"$LOG"; }
 pull_run_listen() {
@@ -167,14 +178,20 @@ if [ "$pid" -gt 0 ] && ! pid_is_listen; then
   exit 0
 fi
 
-# 规则 6：版本漂移（health 新鲜、pid 活着才判）。
-if [ "$fresh" = 1 ] && [ "$bin_mtime" -gt 0 ] && [ -f "$BRIDGE_BIN" ] && pid_is_listen; then
+# 规则 6：版本漂移。漂移存在但没触发重拉时必须留一行原因日志。
+disk_mtime=0
+if [ -f "$BRIDGE_BIN" ]; then
   disk_mtime=$(stat -c %Y "$BRIDGE_BIN" 2>/dev/null || echo 0)
-  if [ "$disk_mtime" -gt $((bin_mtime + 2)) ]; then
+fi
+if [ "$bin_mtime" -gt 0 ] && [ "$disk_mtime" -gt $((bin_mtime + 2)) ]; then
+  if [ "$fresh" = 1 ] && pid_is_listen && [ $((now - disk_mtime)) -ge 10 ]; then
     if kill_pid "$pid"; then
       log "磁盘二进制新于运行版（disk=$disk_mtime running=$bin_mtime），杀 listen(pid=$pid) 待重拉新版"
       exit 0
     fi
+    log "版本漂移（disk=$disk_mtime running=$bin_mtime）但 kill listen(pid=$pid) 失败，等待下一轮"
+  else
+    log "版本漂移存在但未触发重拉（disk=$disk_mtime running=$bin_mtime fresh=$fresh pid=$pid any_listen_pid=$any_listen_pid disk_age=$((now - disk_mtime))s），继续走其余判活规则"
   fi
 fi
 

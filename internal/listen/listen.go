@@ -132,6 +132,47 @@ type Runner struct {
 	// state so periodic backfill can back off (10m) and log throttling
 	// instead of spamming the log and API quota every interval.
 	degradedSince map[string]time.Time
+	// exePath / startBinaryMTime / drift implement listen self-exit on
+	// binary drift: after pull+rebuild the running process notices the
+	// disk binary is newer and exits so run_listen repulls the new
+	// build, without depending on the watchdog cron actually executing
+	// (2026-12-29: scheduler checker skipped the watchdog script body
+	// while health was connected+fresh, so drift repull never fired).
+	exePath          string
+	startBinaryMTime float64
+	drift            driftTracker
+}
+
+// driftTracker requires the newer disk binary to be stable (same mtime
+// and size) for a while before acting, so a rebuild/copy still in
+// flight does not make listen exit into a half-written binary.
+type driftTracker struct {
+	candidateMTime float64
+	candidateSize  int64
+	candidateSince time.Time
+}
+
+const (
+	// driftMTimeSlack matches the watchdog's >2s drift threshold.
+	driftMTimeSlack = 2.0
+	// driftStableFor is how long the newer binary must stay unchanged.
+	driftStableFor = 10 * time.Second
+)
+
+// observe reports whether diskMTime/size is a stable newer binary than
+// the one captured at startup.
+func (d *driftTracker) observe(diskMTime float64, size int64, startMTime float64, now time.Time) bool {
+	if startMTime <= 0 || diskMTime <= startMTime+driftMTimeSlack {
+		*d = driftTracker{}
+		return false
+	}
+	if d.candidateMTime != diskMTime || d.candidateSize != size {
+		d.candidateMTime = diskMTime
+		d.candidateSize = size
+		d.candidateSince = now
+		return false
+	}
+	return now.Sub(d.candidateSince) >= driftStableFor
 }
 
 func NewRunner(cfg *config.Config, client *feishu.Client, inboxStore *inbox.Store, outboxStore *outbox.Store, dedupIndex *dedup.Index, streams *streamstate.Store) (*Runner, error) {
@@ -139,12 +180,16 @@ func NewRunner(cfg *config.Config, client *feishu.Client, inboxStore *inbox.Stor
 	if err != nil {
 		return nil, err
 	}
+	exePath, _ := os.Executable()
+	startMTime := BinaryMTime()
 	r := &Runner{
 		cfg: cfg, client: client, inbox: inboxStore, outbox: outboxStore, dedup: dedupIndex, streams: streams,
 		Logf: func(string, ...any) {}, knownChats: inboxStore.KnownChatTypes(),
 		batches: map[string]*batchWindow{}, parentCache: map[string]parentResult{}, targetSelfCache: map[string]bool{},
-		degradedSince: map[string]time.Time{},
-		health:        Health{PID: os.Getpid(), WSState: "starting", BuildRevision: BuildRevision(), StartedAt: nowFloat(), BinaryMTime: BinaryMTime()},
+		degradedSince:    map[string]time.Time{},
+		exePath:          exePath,
+		startBinaryMTime: startMTime,
+		health:           Health{PID: os.Getpid(), WSState: "starting", BuildRevision: BuildRevision(), StartedAt: nowFloat(), BinaryMTime: startMTime},
 	}
 	if client != nil {
 		r.wsLastRead = client.WSLastReadAt
@@ -310,7 +355,11 @@ func (r *Runner) Run(ctx context.Context) error {
 			}
 			return fmt.Errorf("监听连接结束（非主动退出）")
 		case <-ticker.C:
-			if reason := r.selfExitReason(); reason != "" {
+			reason := r.selfExitReason()
+			if reason == "" {
+				reason = r.binaryDriftReason(time.Now())
+			}
+			if reason != "" {
 				r.setExitReason(reason)
 				r.logf("listen 自退: %s", reason)
 				ws.Close()
@@ -368,6 +417,26 @@ func (r *Runner) selfExitReason() string {
 		if last := r.wsLastRead(); !last.IsZero() && time.Since(last) > frameStaleLimit {
 			return "no_inbound_frame_over_600s"
 		}
+	}
+	return ""
+}
+
+// binaryDriftReason returns a self-exit reason when the executable on
+// disk is a stable newer build than the running one. Stat failure
+// (binary deleted mid-replace) never exits: there is nothing new to
+// repull yet. Only called from the Run ticker goroutine, so the drift
+// tracker needs no lock.
+func (r *Runner) binaryDriftReason(now time.Time) string {
+	if r.exePath == "" || r.startBinaryMTime <= 0 {
+		return ""
+	}
+	info, err := os.Stat(r.exePath)
+	if err != nil {
+		return ""
+	}
+	diskMTime := float64(info.ModTime().UnixNano()) / 1e9
+	if r.drift.observe(diskMTime, info.Size(), r.startBinaryMTime, now) {
+		return fmt.Sprintf("binary_drift disk=%.0f running=%.0f", diskMTime, r.startBinaryMTime)
 	}
 	return ""
 }

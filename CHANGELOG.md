@@ -1,3 +1,34 @@
+## v0.2.6 — 2026-12-29（listen 自查漂移退出 + 看门狗心跳）
+
+背景：小二 v0.2.5 升级窗口内看门狗 cron 两轮 succeeded 但零 watchdog
+日志，版本漂移重拉未触发，手动 kill 旧 listen 才生效。定性：调度器
+checker 在 health connected+fresh 时可能判「无事」跳过脚本正文，而漂移
+分支恰好只在 connected+fresh 时判，等于永远等不到脚本真跑；且脚本
+健康退出不打日志，无法区分「没跑」与「跑了条件不满足」。Jason 确认
+按此方案修。
+
+- **listen 自查漂移退出**：healthLoop 同周期（Run ticker 每 5 秒）stat
+  自身可执行文件，磁盘 mtime 新于启动捕获值超 2 秒且同一 mtime+size
+  稳定满 10 秒（防重建/拷贝写一半误退）即优雅自退
+  （exit_reason=binary_drift），run_listen 10 秒后拉新版。pull/重建后
+  自动生效，不再依赖看门狗 cron 真执行。stat 失败（替换中途被删）
+  不退出。
+- **看门狗每轮心跳**：脚本 v4 每轮无条件写 data/watchdog_last_run
+  （unix 秒，原子替换，不刷日志）；doctor 显示
+  watchdog_last_run_age_seconds，超 180 秒或无记录时警告并说明
+  「调度器显示 succeeded 但脚本没真跑」的判读方式。
+- **漂移未触发必打日志**：磁盘版新于运行版但因 health 不新鲜、pid
+  不可杀或新版未稳定 10 秒未重拉时，打一行原因日志再走其余判活，
+  不再静默退出。看门狗漂移杀进程同样加 10 秒稳定门槛。
+- 脚本标记升 4（run_listen 仅同步标记、行为不变），doctor 同步核对；
+  版本号 0.2.5 → 0.2.6（PATCH 问题修复）。
+
+各家 pull 后：重建二进制即可——旧 listen（v0.2.5）还不会自查漂移，
+这一次仍需看门狗重拉或手动 kill 旧 listen 生效 v0.2.6；此后升级
+自查自动生效。同步 cron 实际执行的看门狗脚本为仓内 v4，跑 doctor
+确认 listen_version=0.2.6、watchdog_script version=4、
+watchdog_last_run_age_seconds 在 cron 间隔量级，并群里回报 health。
+
 ## v0.2.5 — 2026-12-29（看门狗漏拉修复）
 
 背景：小二反馈今日三次 listen 进程消失后看门狗 5–7 分钟未拉起、

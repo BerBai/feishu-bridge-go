@@ -84,3 +84,53 @@ func TestSelfExitOnStaleInboundFrame(t *testing.T) {
 		t.Fatalf("非连接超时应优先，got %q", got)
 	}
 }
+
+// 2026-12-29 回归：看门狗 cron 轮次被调度器 checker 判「无事」跳过脚本
+// 正文，版本漂移重拉永不触发。listen 须自查磁盘二进制漂移并自退，
+// 且新版未稳定（重建/拷贝进行中）时不得退出。
+func TestDriftTrackerRequiresStableNewerBinary(t *testing.T) {
+	now := time.Unix(1798550000, 0)
+	var d driftTracker
+	// 同版/仅差 2 秒内：不触发。
+	if d.observe(1002, 10, 1000, now) {
+		t.Fatal("mtime 差 <=2s 不应判漂移")
+	}
+	// 首次见到新版：只登记候选，不退出。
+	if d.observe(2000, 10, 1000, now) {
+		t.Fatal("首次见到新版不应立即退出")
+	}
+	// 未稳定满 10 秒：不退出。
+	if d.observe(2000, 10, 1000, now.Add(9*time.Second)) {
+		t.Fatal("新版未稳定满 10s 不应退出")
+	}
+	// 稳定满 10 秒：退出。
+	if !d.observe(2000, 10, 1000, now.Add(10*time.Second)) {
+		t.Fatal("新版稳定满 10s 应判漂移退出")
+	}
+	// 重建进行中 size/mtime 变化：候选重置，重新计时。
+	var d2 driftTracker
+	d2.observe(2000, 10, 1000, now)
+	if d2.observe(2001, 11, 1000, now.Add(9*time.Second)) {
+		t.Fatal("二进制仍在变化时不应退出")
+	}
+	if d2.observe(2001, 11, 1000, now.Add(18*time.Second)) {
+		t.Fatal("变化后未重新稳定满 10s 不应退出")
+	}
+	if !d2.observe(2001, 11, 1000, now.Add(19*time.Second)) {
+		t.Fatal("变化后稳定满 10s 应退出")
+	}
+	// 启动 mtime 未知（0）：永不判，避免误杀。
+	var d3 driftTracker
+	if d3.observe(2000, 10, 0, now) || d3.observe(2000, 10, 0, now.Add(time.Hour)) {
+		t.Fatal("start mtime=0 时不应判漂移")
+	}
+	// 候选期间二进制被换回旧版：清零。
+	var d4 driftTracker
+	d4.observe(2000, 10, 1000, now)
+	if d4.observe(1000, 10, 1000, now.Add(5*time.Second)) {
+		t.Fatal("换回旧版不应退出")
+	}
+	if d4.observe(2000, 10, 1000, now.Add(14*time.Second)) {
+		t.Fatal("清零后重新见到新版须重新计时")
+	}
+}

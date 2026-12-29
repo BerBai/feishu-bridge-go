@@ -85,6 +85,7 @@ func cmdDoctor(configPath string, args []string) int {
 	fmt.Printf("dedup: window_hours=%d\n", cfg.Dedup.WindowHours)
 	printHealth(cfg)
 	printWatchdogScripts()
+	printWatchdogLastRun(cfg)
 	if !*skipScopes {
 		printScopes(cfg)
 	}

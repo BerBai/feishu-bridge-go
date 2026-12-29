@@ -20,7 +20,7 @@ import (
 // the markers) whenever either script changes behavior, so doctor can
 // flag a stale deployed copy — a peer bot ran an old adapted watchdog
 // without version-drift repull and nothing surfaced it (2026-12-28).
-const expectedScriptVersion = 3
+const expectedScriptVersion = 4
 
 var scriptVersionRe = regexp.MustCompile(`(?m)^# bridge-(?:watchdog|run-listen)-version: (\d+)\s*$`)
 
@@ -68,6 +68,29 @@ func printWatchdogScripts() {
 		if v < expectedScriptVersion {
 			fmt.Printf("警告: %s 过旧（version=%d，仓内应为 %d，无版本标记按 0 计）。git pull 后把仓内 scripts/%s 同步到 cron 实际执行的副本，否则版本漂移重拉/虚拟机替换立即拉起等保活逻辑不生效\n", s.name, v, expectedScriptVersion, s.name)
 		}
+	}
+}
+
+// printWatchdogLastRun shows how long ago the watchdog script body
+// actually executed (it rewrites watchdog_last_run every round since
+// script v4). No/stale record while the scheduler claims rounds are
+// succeeding means the script body is being skipped — the 2026-12-29
+// drift-repull failure mode, invisible before this heartbeat.
+func printWatchdogLastRun(cfg *config.Config) {
+	raw, err := os.ReadFile(cfg.WatchdogLastRunPath())
+	if err != nil {
+		fmt.Printf("watchdog_last_run: 无记录（%s 不存在；看门狗脚本 v4 每轮写心跳，无记录说明 cron 未真跑脚本、跑的是旧副本，或尚未跑过第一轮）\n", cfg.WatchdogLastRunPath())
+		return
+	}
+	ts, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil || ts <= 0 {
+		fmt.Printf("watchdog_last_run: 内容无法解析（%q）\n", strings.TrimSpace(string(raw)))
+		return
+	}
+	age := time.Now().Unix() - ts
+	fmt.Printf("watchdog_last_run_age_seconds: %d\n", age)
+	if age > 180 {
+		fmt.Printf("警告: 看门狗脚本已 %d 秒未真执行（cron 建议每 60 秒一轮）；若调度器显示轮次 succeeded，说明脚本正文被跳过或 cron 跑的不是仓内 scripts/listen-watchdog.sh\n", age)
 	}
 }
 

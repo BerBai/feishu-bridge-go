@@ -17,7 +17,7 @@ import (
 	"github.com/BerBai/feishu-bridge-go/internal/usage"
 )
 
-const version = "0.2.5"
+const version = "0.2.6"
 
 func main() {
 	os.Exit(run(os.Args[1:]))

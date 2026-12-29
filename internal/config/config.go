@@ -316,6 +316,15 @@ func (c *Config) HookStatePath() string {
 	return filepath.Join(c.DataDir(), "hook_state.json")
 }
 
+// WatchdogLastRunPath is the heartbeat file scripts/listen-watchdog.sh
+// rewrites every round (unix seconds). Doctor reads it to distinguish
+// "watchdog script never actually ran" (e.g. a scheduler checker judged
+// the round a no-op and skipped the script body — 2026-12-29 drift
+// repull never fired) from "ran but chose not to act".
+func (c *Config) WatchdogLastRunPath() string {
+	return filepath.Join(c.DataDir(), "watchdog_last_run")
+}
+
 func (c *Config) IsOwner(openID string) bool {
 	for _, id := range c.Bridge.AllowOpenIDs {
 		if id == openID {
