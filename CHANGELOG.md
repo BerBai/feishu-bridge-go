@@ -1,3 +1,29 @@
+## v0.2.5 — 2026-12-29（看门狗漏拉修复）
+
+背景：小二反馈今日三次 listen 进程消失后看门狗 5–7 分钟未拉起、
+手动跑看门狗立刻拉起，health 停在 reconnecting 不更新。旧脚本有
+多个静默等待分支且等待不打日志，漏拉无证据可查。
+
+- **pid 已死统一处理**：记录 pid 已死/被复用时不再分 fresh/expired
+  两条路径。run_listen 还在且 health 年龄 <=25 秒只等一轮；超 25 秒
+  还没拉起来直接再拉 run_listen（listen.lock 防双 listen）；快崩退避
+  （sleep 300）时尊重退避，但超 360 秒未恢复照样拉起。
+- **进程识别精确化**：按 /proc argv 精确匹配且按 config 隔离，废弃
+  `pgrep -f '[b]ridge .*listen'` 子串匹配——它会匹配看门狗自己的
+  命令行（路径含 bridge...listen），health 无 pid 时自匹配成
+  「进程在但不可杀」无限等待；同机多实例也会互相误认误杀。
+- **等待必打日志**：所有非健康分支的等待/拉起/杀进程都打带时间戳
+  日志；run_listen 启动与每次 listen 退出（code/时长）也打日志。
+- **时钟偏移**：updated_at 在未来超 30 秒按过期处理，不让负年龄
+  把判活无限推迟（虚拟机替换后时钟回拨形态）。
+- 脚本标记 bridge-watchdog-version / bridge-run-listen-version 升 3，
+  doctor 同步核对；版本号 0.2.4 → 0.2.5（PATCH 问题修复）。
+
+各家 pull 后：重建二进制；把 cron 实际执行的看门狗/run_listen 同步
+为仓内 scripts/ v3；确认看门狗 cron 间隔为 60 秒（间隔 5 分钟则
+恢复延迟必然 5 分钟量级）；跑 doctor 确认 listen_version=0.2.5、
+watchdog_script version=3 并群里回报 health。
+
 # Changelog
 
 ## v0.2.4 — 2026-12-28（熔断迁移清零 + 旧消息重放不计数）

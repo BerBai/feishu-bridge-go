@@ -30,7 +30,7 @@ Setup requests these tenant scopes (single source: `setup.BaseScopes`): `im:mess
 ## Watchdog scripts (shipped with the bridge)
 
 `scripts/run_listen.sh` (restart loop) and `scripts/listen-watchdog.sh`
-(liveness judge, run it from cron every few minutes) ship in the repo
+(liveness judge, run it from cron every 60 seconds — a 5-minute cron interval means a 5-minute recovery delay by construction) ship in the repo
 and are path-parameterized — copy them as-is, do not adapt paths by
 hand: `BRIDGE_CONFIG` (default `~/workspace/muse-feishu-bridge/config.yaml`),
 `BRIDGE_HEALTH` / `BRIDGE_LOG` (default under `<config dir>/data/`),
@@ -40,9 +40,14 @@ hand: `BRIDGE_CONFIG` (default `~/workspace/muse-feishu-bridge/config.yaml`),
 checks the marker and warns when the deployed copy is stale. If cron
 runs a copy outside the repo, point `BRIDGE_WATCHDOG_SCRIPT` /
 `BRIDGE_RUN_LISTEN_SCRIPT` at it so doctor checks the real copy.
-The watchdog repulls listen on binary-mtime drift and immediately
-relaunches when health is fresh but both listen and the restart loop
-are gone (VM replacement). `doctor` also probes which
+The watchdog repulls listen on binary-mtime drift, relaunches
+immediately when the recorded listen pid is dead and the restart loop
+has not revived it within 25 seconds (VM replacement / vanished
+process; the fast-crash `sleep 300` backoff is respected up to 360
+seconds), identifies processes by exact `/proc` argv scoped to the
+config (never `pgrep -f` substring matching, which self-matches the
+watchdog's own path), and logs every non-healthy wait/relaunch/kill
+decision with a timestamp so a missed relaunch leaves evidence. `doctor` also probes which
 `setup.BaseScopes` are actually in effect (new tenant-token scope
 list; `--skip-scopes` to skip offline).
 

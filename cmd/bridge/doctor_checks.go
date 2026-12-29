@@ -20,7 +20,7 @@ import (
 // the markers) whenever either script changes behavior, so doctor can
 // flag a stale deployed copy — a peer bot ran an old adapted watchdog
 // without version-drift repull and nothing surfaced it (2026-12-28).
-const expectedScriptVersion = 2
+const expectedScriptVersion = 3
 
 var scriptVersionRe = regexp.MustCompile(`(?m)^# bridge-(?:watchdog|run-listen)-version: (\d+)\s*$`)
 
